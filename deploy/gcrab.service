@@ -1,0 +1,31 @@
+# gcrab systemd user unit
+#
+# Install (as your normal user, matching your OpenClaw setup):
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/gcrab.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now gcrab
+#   loginctl enable-linger $USER        # survive reboots without login
+#
+# Logs: journalctl --user -u gcrab -f
+
+[Unit]
+Description=gcrab agent (Telegram channel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/gcrab run
+Restart=on-failure
+RestartSec=5
+# Hardening — gcrab only needs its data dir and outbound HTTPS.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.gcrab
+PrivateTmp=true
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target

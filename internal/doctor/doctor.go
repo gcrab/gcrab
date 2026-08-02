@@ -1,0 +1,142 @@
+// Package doctor implements `gcrab doctor`: fast, actionable diagnostics.
+package doctor
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/gcrab/gcrab/internal/config"
+	"github.com/gcrab/gcrab/internal/ctxbudget"
+	"github.com/gcrab/gcrab/internal/eventlog"
+	"github.com/gcrab/gcrab/internal/memory"
+)
+
+type check struct {
+	name string
+	ok   bool
+	warn bool
+	msg  string
+}
+
+// Run executes all checks and returns a human-readable report and pass/fail.
+func Run() (string, bool) {
+	var checks []check
+	add := func(name string, ok, warn bool, msg string) {
+		checks = append(checks, check{name, ok, warn, msg})
+	}
+
+	// Config load + validation
+	cfg, err := config.Load()
+	if err != nil {
+		add("config", false, false, err.Error())
+	} else {
+		add("config", true, false, config.Path())
+	}
+
+	// Config file permissions (secrets live there)
+	if fi, err := os.Stat(config.Path()); err == nil {
+		if fi.Mode().Perm()&0o077 != 0 {
+			add("config permissions", false, true, fmt.Sprintf("%s is %v — run: chmod 600 %s", config.Path(), fi.Mode().Perm(), config.Path()))
+		} else {
+			add("config permissions", true, false, "0600")
+		}
+	} else {
+		add("config permissions", true, true, "no config file yet (defaults in use) — run: gcrab init")
+	}
+
+	// Provider credentials
+	switch cfg.Provider {
+	case "anthropic":
+		if cfg.Anthropic.APIKey == "" {
+			add("provider credentials", false, false, "anthropic api_key missing (set GCRAB_ANTHROPIC_API_KEY or config)")
+		} else {
+			add("provider credentials", true, false, "anthropic key present ("+mask(cfg.Anthropic.APIKey)+")")
+		}
+	case "openai-compat":
+		add("provider credentials", true, false, "openai-compat endpoint "+cfg.OpenAI.BaseURL)
+	}
+
+	// Provider reachability (HEAD/TCP-level; no tokens spent)
+	base := cfg.Anthropic.BaseURL
+	if cfg.Provider == "openai-compat" {
+		base = cfg.OpenAI.BaseURL
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	if resp, err := client.Get(base); err != nil {
+		add("provider reachability", false, true, fmt.Sprintf("%s: %v", base, err))
+	} else {
+		resp.Body.Close()
+		add("provider reachability", true, false, fmt.Sprintf("%s (HTTP %d)", base, resp.StatusCode))
+	}
+
+	// Telegram sanity
+	if cfg.Telegram.Enabled {
+		if cfg.Telegram.BotToken == "" {
+			add("telegram", false, false, "enabled but bot_token missing")
+		} else if len(cfg.Telegram.AllowedChatIDs) == 0 {
+			add("telegram", false, false, "enabled but allowed_chat_ids empty — gcrab refuses to run an open bot")
+		} else {
+			add("telegram", true, false, fmt.Sprintf("token present (%s), %d allowlisted chats", mask(cfg.Telegram.BotToken), len(cfg.Telegram.AllowedChatIDs)))
+		}
+	} else {
+		add("telegram", true, true, "disabled")
+	}
+
+	// Data dir writable
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		add("data dir", false, false, err.Error())
+	} else {
+		add("data dir", true, false, cfg.DataDir)
+	}
+
+	// Memory pressure vs context budget
+	mem := memory.New(cfg.DataDir, cfg.Agent.MemoryMaxBytes)
+	m := mem.Read()
+	mt := ctxbudget.EstimateTokens(m)
+	if mt > cfg.Agent.ContextBudgetTokens/2 {
+		add("memory size", false, true, fmt.Sprintf("MEMORY.md ≈%d tokens exceeds half the %d-token budget and will be EXCLUDED from context — prune %s", mt, cfg.Agent.ContextBudgetTokens, mem.Path()))
+	} else {
+		add("memory size", true, false, fmt.Sprintf("≈%d tokens (budget %d)", mt, cfg.Agent.ContextBudgetTokens))
+	}
+
+	// Sessions overview
+	if sessions, err := eventlog.Sessions(cfg.DataDir); err == nil {
+		add("sessions", true, false, fmt.Sprintf("%d session logs", len(sessions)))
+	}
+
+	// Runtime footprint
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	add("runtime", true, false, fmt.Sprintf("go %s, heap %d KB", runtime.Version(), ms.HeapAlloc/1024))
+
+	// Render
+	var b strings.Builder
+	allOK := true
+	for _, c := range checks {
+		icon := "✔"
+		if !c.ok && c.warn {
+			icon = "⚠"
+		} else if !c.ok {
+			icon = "✘"
+			allOK = false
+		}
+		fmt.Fprintf(&b, " %s %-22s %s\n", icon, c.name, c.msg)
+	}
+	if allOK {
+		b.WriteString("\ngcrab doctor: all critical checks passed.\n")
+	} else {
+		b.WriteString("\ngcrab doctor: FAILURES above must be fixed before `gcrab run`.\n")
+	}
+	return b.String(), allOK
+}
+
+func mask(s string) string {
+	if len(s) <= 8 {
+		return "****"
+	}
+	return s[:4] + "…" + s[len(s)-4:]
+}
