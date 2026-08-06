@@ -19,22 +19,56 @@ type CLI struct {
 }
 
 func NewCLI(k *kernel.Kernel) *CLI {
-	return &CLI{Kernel: k, in: bufio.NewReader(os.Stdin)}
+	c := &CLI{}
+	c.Attach(k)
+	return c
+}
+
+// Attach binds the kernel and initialises the reader. Used when the CLI must
+// exist before the kernel (it is also the kernel's approver).
+func (c *CLI) Attach(k *kernel.Kernel) {
+	c.Kernel = k
+	if c.in == nil {
+		c.in = bufio.NewReader(os.Stdin)
+	}
 }
 
 // Approve implements policy.Approver: a y/n prompt on the operator's TTY.
-// The model cannot answer this — it is read from stdin, out-of-band.
+//
+// The model cannot answer this, and neither can text the operator pasted
+// BEFORE the prompt existed. The REPL and this prompt previously shared one
+// buffered reader, so pasting content whose second line was "y" — say, copied
+// from a web page that also prompt-injected the model — silently approved the
+// command that same paste triggered. Buffered input is now discarded before
+// the question is asked, and the answer must be typed after it.
 func (c *CLI) Approve(action, detail string) bool {
-	fmt.Printf("\n⚠ approval needed — %s:\n    %s\n  allow? [y/N] ", action, detail)
-	line, _ := c.in.ReadString('\n')
+	c.drainBuffered()
+	fmt.Printf("\n⚠ approval needed — %s:\n    %s\n  allow? [y/N] ", action, sanitizeDetail(detail))
+	line, err := c.in.ReadString('\n')
+	if err != nil {
+		return false // EOF or error: deny, never default-allow
+	}
 	ans := strings.ToLower(strings.TrimSpace(line))
 	return ans == "y" || ans == "yes"
+}
+
+// drainBuffered discards input already sitting in the reader, so only a
+// deliberate keystroke made after the prompt can answer it.
+func (c *CLI) drainBuffered() {
+	if n := c.in.Buffered(); n > 0 {
+		_, _ = c.in.Discard(n)
+	}
 }
 
 // Run starts the REPL until EOF or "exit".
 func (c *CLI) Run(ctx context.Context) error {
 	fmt.Println("gcrab — type a message, 'exit' to quit.")
 	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		default:
+		}
 		fmt.Print("\n> ")
 		line, err := c.in.ReadString('\n')
 		if err != nil {

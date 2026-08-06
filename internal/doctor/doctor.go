@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/gcrab/gcrab/internal/ctxbudget"
 	"github.com/gcrab/gcrab/internal/eventlog"
 	"github.com/gcrab/gcrab/internal/memory"
+	"github.com/gcrab/gcrab/internal/policy"
 )
 
 type check struct {
@@ -69,8 +71,26 @@ func Run() (string, bool) {
 	if resp, err := client.Get(base); err != nil {
 		add("provider reachability", false, true, fmt.Sprintf("%s: %v", base, err))
 	} else {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		add("provider reachability", true, false, fmt.Sprintf("%s (HTTP %d)", base, resp.StatusCode))
+	}
+
+	// Effective deny backstop: operators must be able to SEE that their config
+	// extended the defaults rather than replacing them.
+	pol := policy.New(cfg.Policy)
+	add("policy", true, false, fmt.Sprintf("exec_mode=%s, %d deny rules active (defaults are always included)",
+		pol.ExecMode(), len(pol.DenyRules())))
+
+	// Workspace / data-dir separation: the workspace is model-writable.
+	if ws, err := filepath.Abs(cfg.Agent.WorkspaceDir); err == nil {
+		if dd, err := filepath.Abs(cfg.DataDir); err == nil {
+			if ws == dd || strings.HasPrefix(ws, dd+string(filepath.Separator)) || strings.HasPrefix(dd, ws+string(filepath.Separator)) {
+				add("workspace isolation", false, false,
+					fmt.Sprintf("workspace %s overlaps data dir %s — file tools could reach config.json and the event log", ws, dd))
+			} else {
+				add("workspace isolation", true, false, ws+" (disjoint from "+dd+")")
+			}
+		}
 	}
 
 	// Telegram sanity
@@ -97,8 +117,8 @@ func Run() (string, bool) {
 	mem := memory.New(cfg.DataDir, cfg.Agent.MemoryMaxBytes)
 	m := mem.Read()
 	mt := ctxbudget.EstimateTokens(m)
-	if mt > cfg.Agent.ContextBudgetTokens/2 {
-		add("memory size", false, true, fmt.Sprintf("MEMORY.md ≈%d tokens exceeds half the %d-token budget and will be EXCLUDED from context — prune %s", mt, cfg.Agent.ContextBudgetTokens, mem.Path()))
+	if mt > cfg.Agent.ContextBudgetTokens/4 {
+		add("memory size", false, true, fmt.Sprintf("MEMORY.md ≈%d tokens exceeds its quarter-share of the %d-token budget and will be EXCLUDED from context — prune %s", mt, cfg.Agent.ContextBudgetTokens, mem.Path()))
 	} else {
 		add("memory size", true, false, fmt.Sprintf("≈%d tokens (budget %d)", mt, cfg.Agent.ContextBudgetTokens))
 	}

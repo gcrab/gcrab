@@ -105,7 +105,7 @@ func (a *Anthropic) Chat(ctx context.Context, system string, msgs []Message, too
 		Messages:  toAnthMessages(msgs),
 	}
 	for _, t := range tools {
-		req.Tools = append(req.Tools, anthTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
+		req.Tools = append(req.Tools, anthTool(t))
 	}
 	body, err := json.Marshal(req)
 	if err != nil {

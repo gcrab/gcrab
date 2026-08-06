@@ -122,9 +122,11 @@ func cmdInit() {
 
 func cmdChat() {
 	cfg := mustLoad()
+	// The CLI is both REPL and approver; wire the approver first, then give it
+	// the kernel, avoiding a struct copy of a type holding live state.
 	cli := &channel.CLI{}
 	k := buildKernel(cfg, cli)
-	*cli = *channel.NewCLI(k)
+	cli.Attach(k)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := cli.Run(ctx); err != nil && ctx.Err() == nil {
@@ -138,13 +140,17 @@ func cmdRun() {
 		fmt.Fprintln(os.Stderr, "no channels enabled: set telegram.enabled=true in", config.Path())
 		os.Exit(1)
 	}
-	tg := &channel.Telegram{}
-	k := buildKernel(cfg, tg)
-	*tg = *channel.NewTelegram(cfg.Telegram, k)
+	// Telegram supplies a per-chat approver at call time, so the kernel needs
+	// no global one. This also removes the old init dance (*tg = *New(...)),
+	// which copied a struct containing a live mutex and map.
+	k := buildKernel(cfg, nil)
+	tg := channel.NewTelegram(cfg.Telegram, k)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	log.Printf("gcrab %s starting (provider=%s)", version, cfg.Provider)
+	// Run blocks until ctx is cancelled and waits for in-flight handlers, so a
+	// SIGTERM during an approved exec still gets its result written to the log.
 	if err := tg.Run(ctx); err != nil && ctx.Err() == nil {
 		log.Fatal(err)
 	}
@@ -157,11 +163,20 @@ func cmdReplay() {
 		os.Exit(2)
 	}
 	cfg := mustLoad()
-	events, err := eventlog.Read(cfg.DataDir, os.Args[2])
+	// Tolerant read: a damaged log must still be inspectable, but the damage is
+	// reported rather than silently skipped — this IS the audit trail.
+	events, corrupt, err := eventlog.ReadTolerant(cfg.DataDir, os.Args[2])
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Print(eventlog.FormatReplay(events))
+	for _, c := range corrupt {
+		where := fmt.Sprintf("line %d", c.Line)
+		if c.Trailing {
+			where += " (final line — likely a crash mid-write)"
+		}
+		fmt.Fprintf(os.Stderr, "!! unreadable %s: %s\n", where, c.Reason)
+	}
 }
 
 func cmdSessions() {

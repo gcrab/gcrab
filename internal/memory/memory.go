@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Store struct {
@@ -52,8 +53,22 @@ func (s *Store) Append(note string) error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 		return err
 	}
+
+	// One note must stay one bullet line. A multi-line note used to become
+	// several non-bullet lines that the trim loop could not drop, permanently
+	// defeating the byte cap.
+	flat := strings.Join(strings.Fields(strings.TrimSpace(note)), " ")
+	if flat == "" {
+		return fmt.Errorf("empty note")
+	}
+	// A single note may claim at most half the file, so an oversized note can
+	// never evict everything already stored.
+	if maxNote := s.maxBytes / 2; len(flat) > maxNote {
+		flat = truncateRunes(flat, maxNote) + " […]"
+	}
+
 	existing, _ := os.ReadFile(s.path)
-	entry := fmt.Sprintf("- %s — %s\n", time.Now().UTC().Format("2006-01-02"), strings.TrimSpace(note))
+	entry := fmt.Sprintf("- %s — %s\n", time.Now().UTC().Format("2006-01-02"), flat)
 	content := string(existing) + entry
 
 	if len(content) > s.maxBytes {
@@ -84,5 +99,47 @@ func (s *Store) Append(note string) error {
 		}
 		content = strings.Join(lines, "\n") + "\n" + notice + "\n"
 	}
-	return os.WriteFile(s.path, []byte(content), 0o600)
+	return writeAtomic(s.path, content)
+}
+
+// writeAtomic replaces the file via temp+rename so a crash mid-write cannot
+// leave MEMORY.md truncated or half-written.
+func writeAtomic(path, content string) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".memory-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp) // no-op once renamed
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func truncateRunes(s string, n int) string {
+	if n <= 0 || len(s) <= n {
+		if n <= 0 {
+			return ""
+		}
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

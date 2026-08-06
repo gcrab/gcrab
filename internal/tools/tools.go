@@ -1,19 +1,34 @@
 // Package tools implements gcrab's lean native tool set.
 //
 // v0.1 ships exactly four tools: exec, read_file, write_file, remember.
-// Everything else is the job of MCP servers (v0.5). File tools are jailed to
-// the workspace directory; exec goes through the policy engine every time.
+// Everything else is the job of MCP servers (v0.5).
+//
+// Two boundaries matter here and both are enforced structurally, not by
+// convention:
+//
+//   - The workspace jail. File tools resolve paths inside WorkspaceDir and
+//     REFUSE any symlink component. Lexical cleaning alone is not enough: a
+//     planted symlink is a jail escape, so symlinks are rejected outright
+//     rather than resolved-and-hoped-about. Opens additionally use O_NOFOLLOW
+//     to close the check-then-open race.
+//   - exec. Every invocation goes through the policy engine first, runs with a
+//     minimal environment (never the agent's own API keys), in its own process
+//     group so the timeout can kill the whole tree, with output bounded as it
+//     streams rather than after the fact.
 package tools
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gcrab/gcrab/internal/config"
 	"github.com/gcrab/gcrab/internal/memory"
@@ -35,10 +50,21 @@ type Registry struct {
 	pol      *policy.Engine
 	approver policy.Approver
 	mem      *memory.Store
+	ws       string // absolute, symlink-resolved workspace root
 }
 
 func NewRegistry(agentCfg config.AgentConfig, pol *policy.Engine, approver policy.Approver, mem *memory.Store) *Registry {
-	return &Registry{agentCfg: agentCfg, pol: pol, approver: approver, mem: mem}
+	ws, err := filepath.Abs(agentCfg.WorkspaceDir)
+	if err != nil {
+		ws = agentCfg.WorkspaceDir
+	}
+	// Resolve the root itself once: the operator's own path may legitimately
+	// traverse a symlink (e.g. /home -> /System/Volumes/Data/home on macOS).
+	// Everything below the root is then required to be symlink-free.
+	if resolved, err := filepath.EvalSymlinks(ws); err == nil {
+		ws = resolved
+	}
+	return &Registry{agentCfg: agentCfg, pol: pol, approver: approver, mem: mem, ws: ws}
 }
 
 // Defs returns tool definitions for the provider.
@@ -74,64 +100,112 @@ func (r *Registry) Defs() []provider.ToolDef {
 }
 
 // Run executes a tool call.
+//
+// Arguments are type-checked rather than coerced. A model that sends
+// {"content": {...}} for write_file previously had the object silently become
+// "" and TRUNCATE the target file to zero bytes while reporting success.
 func (r *Registry) Run(ctx context.Context, name string, input map[string]any) Result {
+	return r.RunWith(ctx, name, input, nil)
+}
+
+// RunWith executes a tool call using a turn-scoped approver.
+//
+// Channels that serve multiple conversations (Telegram) must bind approval to
+// the chat that made the request; a registry-wide approver forced them to keep
+// a mutable "current chat", which misrouted prompts under concurrency.
+func (r *Registry) RunWith(ctx context.Context, name string, input map[string]any, ap policy.Approver) Result {
+	if ap == nil {
+		ap = r.approver
+	}
 	switch name {
 	case "exec":
-		return r.runExec(ctx, strArg(input, "command"))
+		cmd, err := strArg(input, "command")
+		if err != nil {
+			return argErr(err)
+		}
+		return r.runExec(ctx, cmd, ap)
 	case "read_file":
-		return r.readFile(strArg(input, "path"))
+		p, err := strArg(input, "path")
+		if err != nil {
+			return argErr(err)
+		}
+		return r.readFile(p)
 	case "write_file":
-		return r.writeFile(strArg(input, "path"), strArg(input, "content"))
+		p, err := strArg(input, "path")
+		if err != nil {
+			return argErr(err)
+		}
+		content, err := strArg(input, "content")
+		if err != nil {
+			return argErr(err)
+		}
+		return r.writeFile(p, content)
 	case "remember":
-		return r.remember(strArg(input, "note"))
+		note, err := strArg(input, "note")
+		if err != nil {
+			return argErr(err)
+		}
+		return r.remember(note)
 	default:
 		return Result{Content: "unknown tool: " + name, IsError: true}
 	}
 }
 
-func strArg(m map[string]any, k string) string {
-	if v, ok := m[k].(string); ok {
-		return v
+func argErr(err error) Result {
+	return Result{Content: "invalid arguments: " + err.Error(), IsError: true,
+		Meta: map[string]any{"decision": "rejected_bad_arguments"}}
+}
+
+// strArg requires the argument to be present and a string.
+func strArg(m map[string]any, k string) (string, error) {
+	v, ok := m[k]
+	if !ok || v == nil {
+		return "", fmt.Errorf("missing required argument %q", k)
 	}
-	return ""
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("argument %q must be a string, got %T", k, v)
+	}
+	return s, nil
 }
 
 const maxToolOutput = 8 * 1024
 
-func (r *Registry) runExec(ctx context.Context, command string) Result {
+func (r *Registry) runExec(ctx context.Context, command string, ap policy.Approver) Result {
 	if strings.TrimSpace(command) == "" {
 		return Result{Content: "exec: empty command", IsError: true}
 	}
-	decision, reason := r.pol.CheckExec(command)
-	meta := map[string]any{"decision": string(decision), "reason": reason}
+	decision, operatorReason, modelReason := r.pol.CheckExec(command)
+	// operatorReason names the matched rule: it goes to the event log and the
+	// approval prompt. modelReason is vague on purpose — naming the rule that
+	// tripped would give the model a bypass oracle to iterate against.
+	meta := map[string]any{"decision": string(decision), "reason": operatorReason}
+
 	switch decision {
 	case policy.Deny:
-		return Result{Content: "Command denied by policy: " + reason, IsError: true, Meta: meta}
+		return Result{Content: "Command denied by policy: " + modelReason, IsError: true, Meta: meta}
 	case policy.Ask:
-		if r.approver == nil || !r.approver.Approve("exec", command) {
+		if ap == nil {
+			meta["decision"] = "denied_no_approver"
+			meta["reason"] = "exec_mode=ask but no operator approval channel is available"
+			return Result{Content: "Command requires operator approval, but no approval channel is available.", IsError: true, Meta: meta}
+		}
+		if !ap.Approve("exec", command) {
 			meta["decision"] = "denied_by_operator"
 			return Result{Content: "Command was not approved by the operator.", IsError: true, Meta: meta}
 		}
 		meta["decision"] = "approved_by_operator"
 	}
 
-	tctx, cancel := context.WithTimeout(ctx, time.Duration(r.pol.TimeoutSeconds())*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(tctx, "/bin/sh", "-c", command)
-	cmd.Dir = r.agentCfg.WorkspaceDir
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	err := cmd.Run()
-	text := out.String()
-	if len(text) > maxToolOutput {
-		text = text[:maxToolOutput] + "\n[...output truncated at 8KB...]"
+	out, timedOut, runErr := r.spawn(ctx, command)
+	text := truncateUTF8(out, maxToolOutput, "\n[...output truncated at 8KB...]")
+
+	if timedOut {
+		meta["timed_out"] = true
+		return Result{Content: text + "\n[command timed out and its process group was killed]", IsError: true, Meta: meta}
 	}
-	if tctx.Err() == context.DeadlineExceeded {
-		return Result{Content: text + "\n[command timed out]", IsError: true, Meta: meta}
-	}
-	if err != nil {
-		return Result{Content: fmt.Sprintf("%s\n[exit error: %v]", text, err), IsError: true, Meta: meta}
+	if runErr != nil {
+		return Result{Content: fmt.Sprintf("%s\n[exit error: %v]", text, runErr), IsError: true, Meta: meta}
 	}
 	if text == "" {
 		text = "[command succeeded with no output]"
@@ -139,21 +213,137 @@ func (r *Registry) runExec(ctx context.Context, command string) Result {
 	return Result{Content: text, Meta: meta}
 }
 
-// resolveWorkspacePath jails paths inside the workspace (no .., no absolute
-// escapes, no symlink tricks past EvalSymlinks on the parent).
+// spawn runs the command with the four properties that make exec survivable:
+// minimal env, own process group, streaming-bounded output, and a timeout that
+// actually kills the tree.
+func (r *Registry) spawn(ctx context.Context, command string) (out string, timedOut bool, runErr error) {
+	timeout := time.Duration(r.pol.TimeoutSeconds()) * time.Second
+
+	// #nosec G204 -- running an operator-supplied shell command IS this tool.
+	// Every invocation passes through policy.CheckExec first (deny backstop +
+	// RCE-shape detection), then an out-of-band operator approval in ask mode.
+	cmd := exec.Command("/bin/sh", "-c", command)
+	cmd.Dir = r.ws
+	cmd.Env = minimalEnv()
+	setProcGroup(cmd)
+
+	// An explicit pipe (an *os.File) is handed straight to the child, so
+	// os/exec does NOT spawn an internal copier that Wait() would block on.
+	// With cmd.Stdout as a plain io.Writer, a backgrounded grandchild holding
+	// the write end kept Wait() blocked long past the timeout.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return "", false, err
+	}
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+
+	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		_ = pr.Close()
+		return "", false, err
+	}
+	_ = pw.Close() // parent drops its copy; only the child holds the write end now
+
+	var buf bytes.Buffer
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		// Bound what we keep, then drain so the child never blocks on a full pipe.
+		_, _ = io.CopyN(&buf, pr, maxToolOutput+1)
+		_, _ = io.Copy(io.Discard, pr)
+	}()
+
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- cmd.Wait() }()
+
+	select {
+	case runErr = <-waitDone:
+	case <-ctx.Done():
+		timedOut = true
+		killProcGroup(cmd)
+		<-waitDone
+	case <-time.After(timeout):
+		timedOut = true
+		killProcGroup(cmd)
+		<-waitDone
+	}
+
+	// Always reap the group: a command that backgrounded a child and exited
+	// cleanly must not leave it running.
+	killProcGroup(cmd)
+
+	// Closing the read end unblocks the reader even when a surviving
+	// grandchild still holds the write end.
+	_ = pr.Close()
+	<-readDone
+
+	return buf.String(), timedOut, runErr
+}
+
+// minimalEnv is the entire environment a command sees. The agent's own
+// credentials (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, GCRAB_TELEGRAM_BOT_TOKEN,
+// …) are injected by systemd into gcrab's process and must never be inherited:
+// otherwise `env` is a one-line key exfiltration.
+func minimalEnv() []string {
+	keep := []string{"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TERM"}
+	env := make([]string, 0, len(keep)+1)
+	for _, k := range keep {
+		if v, ok := os.LookupEnv(k); ok && v != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	if os.Getenv("PATH") == "" {
+		env = append(env, "PATH=/usr/local/bin:/usr/bin:/bin")
+	}
+	env = append(env, "GCRAB_TOOL=1")
+	return env
+}
+
+var errEscape = errors.New("path escapes workspace")
+
+// resolveWorkspacePath jails a relative path inside the workspace.
+//
+// Two independent checks, because either alone is insufficient:
+//  1. Lexical: Clean("/"+rel) strips ../ prefixes, then the result must sit
+//     under the workspace root (compared WITH a trailing separator, so
+//     /ws-evil does not pass as /ws).
+//  2. Physical: no component of the path may be a symlink. Resolving symlinks
+//     and re-checking would still race; refusing them is simpler and total.
+//     The workspace is agent scratch space — a symlink in it is an attack, not
+//     a workflow.
 func (r *Registry) resolveWorkspacePath(rel string) (string, error) {
 	if rel == "" {
 		return "", fmt.Errorf("empty path")
 	}
-	ws, err := filepath.Abs(r.agentCfg.WorkspaceDir)
-	if err != nil {
-		return "", err
+	if strings.ContainsRune(rel, 0) {
+		return "", fmt.Errorf("path contains NUL")
 	}
-	p := filepath.Join(ws, filepath.Clean("/"+rel)) // Clean("/"+rel) strips any ../ prefixes
-	if p != ws && !strings.HasPrefix(p, ws+string(filepath.Separator)) {
-		return "", fmt.Errorf("path escapes workspace")
+	ws := r.ws
+	clean := filepath.Join(ws, filepath.Clean("/"+rel))
+	if clean != ws && !strings.HasPrefix(clean, ws+string(filepath.Separator)) {
+		return "", errEscape
 	}
-	return p, nil
+
+	rest := strings.TrimPrefix(strings.TrimPrefix(clean, ws), string(filepath.Separator))
+	cur := ws
+	for _, part := range strings.Split(rest, string(filepath.Separator)) {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue // not created yet; nothing to follow
+			}
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: %q is a symlink and gcrab does not follow symlinks out of the workspace", errEscape, part)
+		}
+	}
+	return clean, nil
 }
 
 func (r *Registry) readFile(rel string) Result {
@@ -161,15 +351,20 @@ func (r *Registry) readFile(rel string) Result {
 	if err != nil {
 		return Result{Content: "read_file: " + err.Error(), IsError: true}
 	}
-	b, err := os.ReadFile(p)
+	// #nosec G304 -- path is jailed by resolveWorkspacePath (lexical containment
+	// + no symlink components) and opened with O_NOFOLLOW.
+	f, err := os.OpenFile(p, os.O_RDONLY|oNoFollow, 0)
 	if err != nil {
 		return Result{Content: "read_file: " + err.Error(), IsError: true}
 	}
-	s := string(b)
-	if len(s) > maxToolOutput {
-		s = s[:maxToolOutput] + "\n[...truncated at 8KB...]"
+	defer f.Close()
+	// Bounded read: a huge file must not be pulled entirely into memory just to
+	// be cut to 8KB afterwards.
+	var buf bytes.Buffer
+	if _, err := io.CopyN(&buf, f, maxToolOutput+1); err != nil && err != io.EOF {
+		return Result{Content: "read_file: " + err.Error(), IsError: true}
 	}
-	return Result{Content: s}
+	return Result{Content: truncateUTF8(buf.String(), maxToolOutput, "\n[...truncated at 8KB...]")}
 }
 
 func (r *Registry) writeFile(rel, content string) Result {
@@ -177,10 +372,24 @@ func (r *Registry) writeFile(rel, content string) Result {
 	if err != nil {
 		return Result{Content: "write_file: " + err.Error(), IsError: true}
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	if dir := filepath.Dir(p); dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return Result{Content: "write_file: " + err.Error(), IsError: true}
+		}
+		// MkdirAll may have created intermediate components; re-verify that no
+		// symlink appeared along the way before opening the target.
+		if _, err := r.resolveWorkspacePath(rel); err != nil {
+			return Result{Content: "write_file: " + err.Error(), IsError: true}
+		}
+	}
+	// #nosec G304 -- path is jailed by resolveWorkspacePath and re-verified
+	// after MkdirAll; opened with O_NOFOLLOW.
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|oNoFollow, 0o600)
+	if err != nil {
 		return Result{Content: "write_file: " + err.Error(), IsError: true}
 	}
-	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+	defer f.Close()
+	if _, err := f.WriteString(content); err != nil {
 		return Result{Content: "write_file: " + err.Error(), IsError: true}
 	}
 	return Result{Content: fmt.Sprintf("wrote %d bytes to %s", len(content), rel)}
@@ -194,4 +403,26 @@ func (r *Registry) remember(note string) Result {
 		return Result{Content: "remember: " + err.Error(), IsError: true}
 	}
 	return Result{Content: "noted."}
+}
+
+// truncateUTF8 cuts s to at most n bytes WITHOUT splitting a rune, then appends
+// note. Byte slicing produced invalid UTF-8 that surfaced as replacement
+// characters in prompts and could make Telegram reject a chunk.
+func truncateUTF8(s string, n int, note string) string {
+	if len(s) <= n {
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	// Guard against a malformed tail leaving a partial rune at the boundary.
+	for cut > 0 {
+		if r, size := utf8.DecodeLastRuneInString(s[:cut]); r == utf8.RuneError && size <= 1 {
+			cut--
+			continue
+		}
+		break
+	}
+	return s[:cut] + note
 }

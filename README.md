@@ -8,13 +8,14 @@ gcrab exists because the big self-hosted agents got heavy: multi-hundred-MB inst
 
 ## Design principles
 
-1. **Hard context budget.** The context compiler enforces a token ceiling *before* every provider call. Trims are logged, never silent. Default 8K — local-model friendly.
-2. **Replayable event log.** Session history is *derived* from an append-only JSONL log — there is no separate mutable store to poison. `gcrab replay <session>` shows exactly what happened, including every policy decision.
-3. **Policy outside the tools.** Exec goes through the policy engine every time, in every mode, on every backend. The deny backstop (destructive commands, pipe-to-shell) cannot be disabled.
-4. **Out-of-band approvals.** Approval is a question to the *operator* (terminal y/n, or a reply from an allowlisted Telegram chat). Nothing the model outputs can satisfy it.
-5. **Deny-by-default channels.** An empty Telegram allowlist means the bot refuses to start — not that it's open to the world.
-6. **Plaintext, bounded memory.** One human-editable `MEMORY.md` with a byte cap. No database, no embeddings. Symlink it into a git repo if you want versioned memory.
-7. **Workspace jail.** File tools cannot touch anything outside the workspace directory.
+1. **Hard context budget.** The context compiler enforces a token ceiling before **every** provider call — including every round inside a tool loop, where feature-rich agents let context grow without bound. Trims are logged, never silent. Default 8K — local-model friendly.
+2. **Replayable event log.** Session history is *derived* from an append-only JSONL log — there is no separate mutable store to poison. Every event carries a monotonic sequence number, so a missing record shows up as a `GAP` at replay instead of passing as continuity. `gcrab replay <session>` shows exactly what happened, including every policy decision.
+3. **Policy outside the tools.** Exec goes through the policy engine every time, in every mode, on every backend. The deny backstop is the union of gcrab's built-in rules and yours: config is **additive and cannot shrink it**, so "cannot be disabled" is true by construction. It covers destructive commands and all three remote-code-execution shapes — `curl … | sh`, download-then-run, and `eval "$(curl …)"` — for shells *and* interpreters (python, perl, node, …).
+4. **Out-of-band approvals.** Approval is a question to the *operator*. On Telegram it is bound to the requesting chat and correlated by a **per-request nonce** you must quote back, so a stale answer, a concurrent request, or a different chat cannot satisfy it. On the terminal, buffered input is discarded before the prompt is drawn, so pasted text cannot pre-answer it. Nothing the model outputs reaches this path.
+5. **Deny-by-default channels.** An empty Telegram allowlist means the bot refuses to start — not that it's open to the world. `allowed_user_ids` additionally gates *who* may speak inside an allowed group, since a group chat ID would otherwise make every member an operator.
+6. **Plaintext, bounded memory.** One human-editable `MEMORY.md` with a byte cap, written atomically. No database, no embeddings. Symlink it into a git repo if you want versioned memory.
+7. **Workspace jail.** File tools cannot touch anything outside the workspace directory: paths are lexically contained, **no path component may be a symlink**, and opens use `O_NOFOLLOW`. The workspace is required to live outside the data directory, so even a jail failure cannot reach `config.json` or the event log.
+8. **exec is contained.** Commands run with a minimal environment (never gcrab's own API keys), in their own process group so the timeout kills the whole tree, with output bounded as it streams rather than after the fact.
 
 ## Quickstart
 
@@ -95,14 +96,14 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
     "context_budget_tokens": 8000,      // HARD ceiling on assembled prompt
     "max_output_tokens": 1024,
     "max_tool_turns": 8,                // runaway guard
-    "memory_max_bytes": 16384,
-    "workspace_dir": "~/.gcrab/workspace"
+    "memory_max_bytes": 4096,           // must fit a quarter of the budget
+    "workspace_dir": "~/.gcrab-workspace"  // MUST be outside data_dir
   },
-  "telegram": { "enabled": false, "bot_token": "", "allowed_chat_ids": [] },
+  "telegram": { "enabled": false, "bot_token": "", "allowed_chat_ids": [], "allowed_user_ids": [] },
   "policy": {
     "exec_mode": "ask",                 // deny | ask | allow
     "exec_timeout_seconds": 60,
-    "deny_substrings": ["rm -rf /", "mkfs", ...]   // applies in EVERY mode
+    "deny_substrings": ["my-custom-rule"]   // ADDED to the built-ins, never replaces them
   },
   "data_dir": "~/.gcrab"
 }

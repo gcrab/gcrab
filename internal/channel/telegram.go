@@ -1,18 +1,20 @@
 package channel
 
 import (
-	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gcrab/gcrab/internal/config"
 	"github.com/gcrab/gcrab/internal/kernel"
@@ -21,24 +23,45 @@ import (
 // Telegram is a long-polling bot channel built directly on the Bot API with
 // net/http — no third-party library, no webhook, no inbound port.
 //
-// Hardening choices, each mapped to a documented incumbent failure:
-//   - Chat-ID allowlist, deny-by-default (unconfigured ≠ open to the world).
-//   - Circuit-breaker reconnect with jittered exponential backoff; initial
-//     failures (DNS on boot before network is up) retry instead of exiting.
+// Hardening choices, each mapped to a documented failure:
+//   - Chat-ID allowlist, deny-by-default (unconfigured ≠ open to the world),
+//     PLUS an optional sender allowlist so adding the bot to a group does not
+//     silently promote every member to operator.
+//   - Circuit-breaker reconnect with jittered exponential backoff, capped
+//     including the jitter.
 //   - Strict session key "telegram:<chatID>": replies can only ever be sent to
-//     the chat the session belongs to. No cross-channel routing table to leak.
-//   - Approvals are inline y/n messages FROM an allowlisted chat, correlated
-//     by a per-request nonce — nothing the model outputs can satisfy them.
+//     the chat the session belongs to.
+//   - Approvals are correlated by a per-request NONCE and bound to the
+//     originating chat. The reply must quote the nonce, so neither a stale
+//     answer, a concurrent request, nor another chat can satisfy one — and
+//     nothing the model emits ever reaches this path.
+//   - The bot token never appears in a log line: transport errors are redacted
+//     before they are formatted (url.Error embeds the full request URL, and the
+//     token lives in that URL's path).
 type Telegram struct {
 	cfg    config.TelegramConfig
 	kernel *kernel.Kernel
 	client *http.Client
 	base   string
+	token  string
 
-	mu       sync.Mutex
-	pending  map[int64]chan bool // chatID -> approval answer channel
-	approvCh int64               // chat currently being asked (0 = none)
+	mu      sync.Mutex
+	pending map[string]*approval // nonce -> waiting request
+
+	sem chan struct{} // bounds concurrent handlers
+	wg  sync.WaitGroup
 }
+
+type approval struct {
+	chatID int64
+	ch     chan bool
+}
+
+const (
+	maxConcurrentHandlers = 4
+	approvalTimeout       = 120 * time.Second
+	maxApprovalDetail     = 1500
+)
 
 func NewTelegram(cfg config.TelegramConfig, k *kernel.Kernel) *Telegram {
 	return &Telegram{
@@ -46,7 +69,9 @@ func NewTelegram(cfg config.TelegramConfig, k *kernel.Kernel) *Telegram {
 		kernel:  k,
 		client:  &http.Client{Timeout: 70 * time.Second}, // > long-poll timeout
 		base:    "https://api.telegram.org/bot" + cfg.BotToken,
-		pending: map[int64]chan bool{},
+		token:   cfg.BotToken,
+		pending: map[string]*approval{},
+		sem:     make(chan struct{}, maxConcurrentHandlers),
 	}
 }
 
@@ -54,8 +79,13 @@ type tgUpdate struct {
 	UpdateID int64 `json:"update_id"`
 	Message  *struct {
 		Text string `json:"text"`
+		From *struct {
+			ID       int64  `json:"id"`
+			Username string `json:"username"`
+		} `json:"from"`
 		Chat struct {
-			ID int64 `json:"id"`
+			ID   int64  `json:"id"`
+			Type string `json:"type"`
 		} `json:"chat"`
 	} `json:"message"`
 }
@@ -66,48 +96,71 @@ type tgResponse struct {
 	Result      json.RawMessage `json:"result"`
 }
 
+// redact strips the bot token from any string before it can be logged.
+func (t *Telegram) redact(s string) string {
+	if t.token == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, t.token, "<bot-token-redacted>")
+}
+
+// redactErr wraps an error so its message can never carry the token.
+func (t *Telegram) redactErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s", t.redact(err.Error()))
+}
+
 func (t *Telegram) api(ctx context.Context, method string, params url.Values) (*tgResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.base+"/"+method, strings.NewReader(params.Encode()))
 	if err != nil {
-		return nil, err
+		return nil, t.redactErr(err)
 	}
 	req.Header.Set("content-type", "application/x-www-form-urlencoded")
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return nil, err
+		// url.Error contains the full URL, and the token is in the path.
+		return nil, t.redactErr(err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, err
+		return nil, t.redactErr(err)
 	}
 	var tr tgResponse
 	if err := json.Unmarshal(body, &tr); err != nil {
-		return nil, fmt.Errorf("telegram %s: bad response: %.200s", method, body)
+		return nil, fmt.Errorf("telegram %s: bad response: %.200s", method, t.redact(string(body)))
 	}
 	if !tr.OK {
-		return &tr, fmt.Errorf("telegram %s: %s", method, tr.Description)
+		return &tr, fmt.Errorf("telegram %s: %s", method, t.redact(tr.Description))
 	}
 	return &tr, nil
 }
 
-func (t *Telegram) send(ctx context.Context, chatID int64, text string) {
-	// Telegram caps messages at 4096 chars; split conservatively.
+func (t *Telegram) send(ctx context.Context, chatID int64, text string) error {
+	// Telegram caps messages at 4096 chars; split on rune boundaries so a
+	// multi-byte character is never cut in half.
 	for len(text) > 0 {
 		chunk := text
 		if len(chunk) > 4000 {
-			chunk = chunk[:4000]
+			cut := 4000
+			for cut > 0 && !utf8.RuneStart(chunk[cut]) {
+				cut--
+			}
+			chunk = chunk[:cut]
 		}
 		text = text[len(chunk):]
 		p := url.Values{"chat_id": {fmt.Sprint(chatID)}, "text": {chunk}}
 		if _, err := t.api(ctx, "sendMessage", p); err != nil {
 			log.Printf("telegram send to %d failed: %v", chatID, err)
-			return
+			return err
 		}
 	}
+	return nil
 }
 
-func (t *Telegram) allowed(chatID int64) bool {
+func (t *Telegram) chatAllowed(chatID int64) bool {
 	for _, id := range t.cfg.AllowedChatIDs {
 		if id == chatID {
 			return true
@@ -116,40 +169,137 @@ func (t *Telegram) allowed(chatID int64) bool {
 	return false
 }
 
-// Approve implements policy.Approver over Telegram: asks the SAME allowlisted
-// chat and waits (max 120s) for a literal "yes"/"y" reply. Correlated via the
-// pending map keyed by chat ID; model output never reaches this path.
-func (t *Telegram) Approve(action, detail string) bool {
-	t.mu.Lock()
-	chatID := t.approvCh
-	if chatID == 0 {
-		t.mu.Unlock()
-		return false // no active chat context — fail closed
+// senderAllowed enforces the optional per-user allowlist. Without it, adding
+// the bot to an allowlisted GROUP makes every member of that group an operator
+// — and an approver.
+func (t *Telegram) senderAllowed(userID int64) bool {
+	if len(t.cfg.AllowedUserIDs) == 0 {
+		return true // not configured: chat allowlist is the only gate
 	}
-	ch := make(chan bool, 1)
-	t.pending[chatID] = ch
+	for _, id := range t.cfg.AllowedUserIDs {
+		if id == userID {
+			return true
+		}
+	}
+	return false
+}
+
+func newNonce() string {
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano()%100000)
+	}
+	return hex.EncodeToString(b)
+}
+
+// ApproveFor implements the chat-scoped approval used by the kernel.
+//
+// The prompt is sent to the chat that made the request (never to whichever
+// chat happened to message most recently), and the answer must quote the
+// nonce, so a late "yes" from an earlier request cannot authorise a later one.
+func (t *Telegram) ApproveFor(chatID int64, action, detail string) bool {
+	if chatID == 0 {
+		return false // no chat context — fail closed
+	}
+	nonce := newNonce()
+	a := &approval{chatID: chatID, ch: make(chan bool, 1)}
+
+	t.mu.Lock()
+	t.pending[nonce] = a
 	t.mu.Unlock()
 	defer func() {
 		t.mu.Lock()
-		delete(t.pending, chatID)
+		// Delete only OUR entry: keying by nonce means a stale request can no
+		// longer remove a live one.
+		if cur, ok := t.pending[nonce]; ok && cur == a {
+			delete(t.pending, nonce)
+		}
 		t.mu.Unlock()
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	t.send(ctx, chatID, fmt.Sprintf("⚠ approval needed — %s:\n%s\n\nReply 'yes' within 2 minutes to allow.", action, detail))
+	// The detail is model-authored: bound it and strip formatting so it cannot
+	// forge a second, benign-looking prompt inside this one.
+	safe := sanitizeDetail(detail)
+	sendCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	err := t.send(sendCtx, chatID, fmt.Sprintf(
+		"⚠ approval needed — %s\n\n%s\n\nReply exactly:  yes %s\n(expires in 2 minutes; anything else denies)",
+		action, safe, nonce))
 	cancel()
+	if err != nil {
+		// If the operator never saw the prompt, nothing may be approved.
+		log.Printf("telegram: approval prompt to %d failed to send: %v", chatID, err)
+		return false
+	}
 
 	select {
-	case ok := <-ch:
+	case ok := <-a.ch:
 		return ok
-	case <-time.After(120 * time.Second):
+	case <-time.After(approvalTimeout):
 		return false // timeout = deny, always
 	}
 }
 
-// Run long-polls updates until ctx is cancelled. Reconnects with capped,
-// jittered exponential backoff; never exits on transient network errors and
-// never hammers the API (the WhatsApp reconnect-storm ban is the cautionary tale).
+// sanitizeDetail bounds and flattens model-authored text used in an operator
+// prompt.
+func sanitizeDetail(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	if len(s) > maxApprovalDetail {
+		cut := maxApprovalDetail
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + " […truncated]"
+	}
+	return s
+}
+
+// answerApproval routes a reply of the form "yes <nonce>" / "no <nonce>" to the
+// waiting request. Returns true if the message was consumed as an answer.
+//
+// The send is non-blocking on a buffered channel and the map entry is removed
+// under the same lock, so a second answer can never block the poll loop. The
+// previous implementation did a blocking send while holding the mutex, which
+// permanently wedged the entire bot.
+func (t *Telegram) answerApproval(chatID int64, text string) bool {
+	fields := strings.Fields(strings.ToLower(text))
+	if len(fields) < 2 {
+		return false
+	}
+	var ok bool
+	switch fields[0] {
+	case "yes", "y", "approve":
+		ok = true
+	case "no", "n", "deny":
+		ok = false
+	default:
+		return false
+	}
+	nonce := fields[1]
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	a, found := t.pending[nonce]
+	if !found || a.chatID != chatID {
+		// Unknown or wrong-chat nonce: not an answer, and never an approval.
+		return false
+	}
+	delete(t.pending, nonce)
+	select {
+	case a.ch <- ok: // buffered, cap 1 — cannot block
+	default:
+	}
+	return true
+}
+
+// Run long-polls updates until ctx is cancelled.
 func (t *Telegram) Run(ctx context.Context) error {
 	if len(t.cfg.AllowedChatIDs) == 0 {
 		return fmt.Errorf("telegram: allowed_chat_ids is empty — refusing to start an open bot (add your chat ID to config)")
@@ -158,7 +308,10 @@ func (t *Telegram) Run(ctx context.Context) error {
 	backoff := time.Second
 	const maxBackoff = 5 * time.Minute
 
-	log.Printf("telegram: long-polling started (allowlist: %d chats)", len(t.cfg.AllowedChatIDs))
+	log.Printf("telegram: long-polling started (allowlist: %d chats, %d users)",
+		len(t.cfg.AllowedChatIDs), len(t.cfg.AllowedUserIDs))
+	defer t.wg.Wait() // do not exit while a handler is mid-turn
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -172,10 +325,16 @@ func (t *Telegram) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			jitter := time.Duration(rand.Int63n(int64(backoff / 2)))
-			log.Printf("telegram: poll error (%v); retrying in %v", err, backoff+jitter)
+			// Cap the TOTAL wait including jitter; previously the cap applied
+			// to the base only, so real waits overshot it by up to 50%.
+			jitter := randDuration(backoff / 2)
+			wait := backoff + jitter
+			if wait > maxBackoff {
+				wait = maxBackoff
+			}
+			log.Printf("telegram: poll error (%v); retrying in %v", err, wait)
 			select {
-			case <-time.After(backoff + jitter):
+			case <-time.After(wait):
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -184,13 +343,14 @@ func (t *Telegram) Run(ctx context.Context) error {
 			}
 			continue
 		}
-		backoff = time.Second // healthy poll resets the breaker
+		backoff = time.Second
 
 		var updates []tgUpdate
 		if err := json.Unmarshal(tr.Result, &updates); err != nil {
-			log.Printf("telegram: bad updates payload: %v", err)
+			log.Printf("telegram: bad updates payload: %v", t.redact(err.Error()))
 			continue
 		}
+
 		for _, u := range updates {
 			if u.UpdateID >= offset {
 				offset = u.UpdateID + 1
@@ -199,46 +359,86 @@ func (t *Telegram) Run(ctx context.Context) error {
 				continue
 			}
 			chatID := u.Message.Chat.ID
-			if !t.allowed(chatID) {
+			if !t.chatAllowed(chatID) {
 				log.Printf("telegram: ignored message from non-allowlisted chat %d", chatID)
+				continue
+			}
+			var userID int64
+			if u.Message.From != nil {
+				userID = u.Message.From.ID
+			}
+			if !t.senderAllowed(userID) {
+				log.Printf("telegram: ignored message from non-allowlisted sender %d in chat %d", userID, chatID)
 				continue
 			}
 			text := strings.TrimSpace(u.Message.Text)
 
 			// Approval replies short-circuit before reaching the kernel.
-			t.mu.Lock()
-			if ch, waiting := t.pending[chatID]; waiting {
-				ans := strings.ToLower(text)
-				ch <- ans == "yes" || ans == "y"
-				t.mu.Unlock()
+			if t.answerApproval(chatID, text) {
 				continue
 			}
-			t.mu.Unlock()
 
-			go t.handle(ctx, chatID, text)
+			t.dispatch(ctx, chatID, text)
 		}
 	}
 }
 
+// dispatch runs a handler, bounded by a worker pool. An unbounded goroutine per
+// message let one allowlisted chat multiply provider spend and OOM the daemon.
+func (t *Telegram) dispatch(ctx context.Context, chatID int64, text string) {
+	select {
+	case t.sem <- struct{}{}:
+	case <-ctx.Done():
+		return
+	default:
+		_ = t.send(ctx, chatID, "gcrab is busy with earlier messages; try again shortly.")
+		return
+	}
+	t.wg.Add(1)
+	go func() {
+		defer func() {
+			<-t.sem
+			t.wg.Done()
+			if r := recover(); r != nil {
+				log.Printf("telegram: handler panic for chat %d: %v", chatID, r)
+			}
+		}()
+		t.handle(ctx, chatID, text)
+	}()
+}
+
 func (t *Telegram) handle(ctx context.Context, chatID int64, text string) {
-	// Session key binds this conversation to exactly this chat. The reply
-	// target below is the same chatID — routing cannot cross sessions.
+	// Session key binds this conversation to exactly this chat, and the
+	// approver below is bound to the same chat — no global "current chat".
 	session := fmt.Sprintf("telegram:%d", chatID)
-
-	t.mu.Lock()
-	t.approvCh = chatID
-	t.mu.Unlock()
-
-	reply, err := t.kernel.Handle(ctx, session, text)
+	reply, err := t.kernel.HandleWithApprover(ctx, session, text, chatApprover{t: t, chatID: chatID})
 	if err != nil {
-		t.send(ctx, chatID, "error: "+err.Error())
+		_ = t.send(ctx, chatID, "error: "+t.redact(err.Error()))
 		return
 	}
 	if strings.TrimSpace(reply) == "" {
 		reply = "[no reply]"
 	}
-	t.send(ctx, chatID, reply)
+	_ = t.send(ctx, chatID, reply)
 }
 
-// helper for bytes import retention if unused elsewhere
-var _ = bytes.MinRead
+// chatApprover binds approvals to one chat for the lifetime of one turn.
+type chatApprover struct {
+	t      *Telegram
+	chatID int64
+}
+
+func (c chatApprover) Approve(action, detail string) bool {
+	return c.t.ApproveFor(c.chatID, action, detail)
+}
+
+func randDuration(max time.Duration) time.Duration {
+	if max <= 0 {
+		return 0
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(max)))
+	if err != nil {
+		return max / 2
+	}
+	return time.Duration(n.Int64())
+}

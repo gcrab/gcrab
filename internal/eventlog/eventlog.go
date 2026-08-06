@@ -6,12 +6,26 @@
 // *derived* from it, never stored separately, so it cannot drift or be
 // silently "compacted" behind the operator's back. `gcrab replay <session>`
 // prints the linear history.
+//
+// Durability and integrity properties:
+//
+//   - One writer per session, shared process-wide (Open refcounts). Two
+//     concurrent handlers appending through independent file handles could
+//     interleave a >PIPE_BUF write and tear a JSON line; a shared mutex makes
+//     that impossible.
+//   - Every event carries a monotonic sequence number, so a gap caused by a
+//     crash or a failed write is DETECTABLE at replay rather than invisible.
+//   - Reads tolerate a torn final line (crash mid-write) but report corruption
+//     anywhere earlier, and a single oversized line can no longer render an
+//     entire session permanently unreadable.
 package eventlog
 
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,13 +45,21 @@ const (
 	ToolCall         Kind = "tool_call"
 	ToolResult       Kind = "tool_result"
 	PolicyDecision   Kind = "policy_decision"
+	ApprovalRequest  Kind = "approval_request"
+	ApprovalOutcome  Kind = "approval_outcome"
+	ContextTrim      Kind = "context_trim"
 	Compaction       Kind = "compaction"
 	Error            Kind = "error"
 )
 
+// maxLineBytes bounds a single log line on read. Lines longer than this are
+// reported as corrupt and skipped rather than aborting the whole session.
+const maxLineBytes = 8 << 20
+
 // Event is one immutable log entry.
 type Event struct {
 	Time    time.Time `json:"t"`
+	Seq     uint64    `json:"seq"`
 	Session string    `json:"session"`
 	Kind    Kind      `json:"kind"`
 	// Text carries the human-readable payload (message text, tool output...).
@@ -46,13 +68,22 @@ type Event struct {
 	Meta map[string]any `json:"meta,omitempty"`
 }
 
-// Log is an append-only writer for one session.
+// Log is an append-only writer for one session. Instances are shared: use Open
+// to acquire and Close to release.
 type Log struct {
 	mu   sync.Mutex
 	f    *os.File
 	path string
 	sess string
+	seq  uint64
+	refs int
+	sync bool
 }
+
+var (
+	openMu   sync.Mutex
+	openLogs = map[string]*Log{}
+)
 
 // sanitizeSession keeps session IDs filesystem-safe. Channel adapters build
 // session IDs like "telegram:12345"; this prevents path tricks.
@@ -66,10 +97,15 @@ func sanitizeSession(s string) string {
 			b.WriteRune('_')
 		}
 	}
+	if b.Len() == 0 {
+		return "session"
+	}
 	return b.String()
 }
 
-// Open opens (creating if needed) the log for a session under dataDir/sessions.
+// Open returns the shared append-only log for a session, creating it if needed.
+// Callers must Close exactly once; the underlying file is closed when the last
+// reference is released.
 func Open(dataDir, session string) (*Log, error) {
 	session = sanitizeSession(session)
 	dir := filepath.Join(dataDir, "sessions")
@@ -77,55 +113,222 @@ func Open(dataDir, session string) (*Log, error) {
 		return nil, err
 	}
 	path := filepath.Join(dir, session+".jsonl")
+
+	openMu.Lock()
+	defer openMu.Unlock()
+	if l, ok := openLogs[path]; ok {
+		l.mu.Lock()
+		l.refs++
+		l.mu.Unlock()
+		return l, nil
+	}
+
+	// #nosec G304 -- session id passed through sanitizeSession (allowlist of
+	// [A-Za-z0-9:_-]), so the path cannot leave dataDir/sessions.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	return &Log{f: f, path: path, sess: session}, nil
+	// Resume the sequence from whatever is already on disk so numbering stays
+	// monotonic across restarts and gaps remain meaningful.
+	seq := lastSeq(path)
+	l := &Log{f: f, path: path, sess: session, seq: seq, refs: 1}
+	openLogs[path] = l
+	return l, nil
 }
 
-// Append writes one event (fsync'd line-by-line durability is deliberately
-// skipped for VPS disk longevity; the OS page cache window is acceptable).
+// lastSeq returns the highest sequence number already recorded, or 0.
+func lastSeq(path string) uint64 {
+	evs, _, err := read(path)
+	if err != nil {
+		return 0
+	}
+	var max uint64
+	for _, e := range evs {
+		if e.Seq > max {
+			max = e.Seq
+		}
+	}
+	return max
+}
+
+// Append writes one event. Errors are returned, never swallowed: a log that
+// stops recording while the agent keeps executing tools is worse than a crash.
 func (l *Log) Append(kind Kind, text string, meta map[string]any) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	ev := Event{Time: time.Now().UTC(), Session: l.sess, Kind: kind, Text: text, Meta: meta}
+	l.seq++
+	ev := Event{Time: time.Now().UTC(), Seq: l.seq, Session: l.sess, Kind: kind, Text: text, Meta: meta}
 	b, err := json.Marshal(ev)
 	if err != nil {
+		l.seq--
 		return err
 	}
-	if _, err := l.f.Write(append(b, '\n')); err != nil {
-		return err
+	b = append(b, '\n')
+	// One write call under one mutex: with O_APPEND this is atomic against
+	// other processes for reasonable sizes, and the mutex covers this one.
+	if _, err := l.f.Write(b); err != nil {
+		return fmt.Errorf("event log write failed (%s): %w", l.path, err)
+	}
+	if l.sync {
+		return l.f.Sync()
 	}
 	return nil
 }
 
-// Close closes the underlying file.
-func (l *Log) Close() error { return l.f.Close() }
+// SetSync enables fsync-per-event. Off by default (VPS disk longevity); on for
+// operators who need the audit trail to survive power loss.
+func (l *Log) SetSync(on bool) {
+	l.mu.Lock()
+	l.sync = on
+	l.mu.Unlock()
+}
+
+// Sync flushes buffered writes to stable storage.
+func (l *Log) Sync() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.f.Sync()
+}
+
+// Close releases one reference, closing the file when the last one goes.
+func (l *Log) Close() error {
+	openMu.Lock()
+	defer openMu.Unlock()
+	l.mu.Lock()
+	l.refs--
+	last := l.refs <= 0
+	l.mu.Unlock()
+	if !last {
+		return nil
+	}
+	delete(openLogs, l.path)
+	return l.f.Close()
+}
 
 // Path returns the on-disk path (for doctor/replay output).
 func (l *Log) Path() string { return l.path }
 
-// Read returns all events for a session.
+// Corruption describes an unreadable region of a log.
+type Corruption struct {
+	Line     int
+	Reason   string
+	Trailing bool // true if this was the final line (tolerable: crash mid-write)
+}
+
+// Read returns all events for a session, plus any corruption detected.
+// A torn final line is tolerated; anything else is reported so the operator
+// knows the audit trail has a hole.
 func Read(dataDir, session string) ([]Event, error) {
 	path := filepath.Join(dataDir, "sessions", sanitizeSession(session)+".jsonl")
-	f, err := os.Open(path)
+	evs, corrupt, err := read(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	var out []Event
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		var ev Event
-		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
-			// A torn final line (crash mid-write) is tolerated; anything else is reported.
-			continue
+	for _, c := range corrupt {
+		if !c.Trailing {
+			return evs, fmt.Errorf("event log %s is corrupt at line %d (%s); history may be incomplete", path, c.Line, c.Reason)
 		}
-		out = append(out, ev)
 	}
-	return out, sc.Err()
+	return evs, nil
+}
+
+// ReadTolerant returns events and corruption without failing, for `replay`.
+func ReadTolerant(dataDir, session string) ([]Event, []Corruption, error) {
+	path := filepath.Join(dataDir, "sessions", sanitizeSession(session)+".jsonl")
+	return read(path)
+}
+
+func read(path string) ([]Event, []Corruption, error) {
+	// #nosec G304 -- path built from sanitizeSession; see Open.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+
+	// A crash mid-write leaves a partial line with NO trailing newline. That
+	// is the only tolerable corruption, so detect it exactly rather than
+	// inferring it from read position.
+	endsWithNewline := true
+	if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], fi.Size()-1); err == nil {
+			endsWithNewline = last[0] == '\n'
+		}
+	}
+
+	// bufio.Reader (not Scanner): a single oversized line must not make the
+	// entire session permanently unreadable.
+	br := bufio.NewReaderSize(f, 64*1024)
+	var (
+		out         []Event
+		corrupt     []Corruption
+		lineNo      int
+		lastContent int
+	)
+	for {
+		lineNo++
+		line, err := readLine(br, maxLineBytes)
+		atEOF := errors.Is(err, io.EOF)
+		if err != nil && !atEOF {
+			if errors.Is(err, errLineTooLong) {
+				corrupt = append(corrupt, Corruption{Line: lineNo, Reason: "line exceeds 8MB"})
+				continue
+			}
+			return out, corrupt, err
+		}
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed != "" {
+			lastContent = lineNo
+			var ev Event
+			if jerr := json.Unmarshal([]byte(trimmed), &ev); jerr != nil {
+				corrupt = append(corrupt, Corruption{Line: lineNo, Reason: jerr.Error()})
+			} else {
+				out = append(out, ev)
+			}
+		}
+		if atEOF {
+			break
+		}
+	}
+
+	// Only an unterminated FINAL line counts as a tolerable crash artifact.
+	// Anything else is real corruption of the audit trail.
+	if !endsWithNewline && len(corrupt) > 0 {
+		if last := &corrupt[len(corrupt)-1]; last.Line == lastContent {
+			last.Trailing = true
+		}
+	}
+	return out, corrupt, nil
+}
+
+var errLineTooLong = errors.New("log line too long")
+
+// readLine reads one line, returning errLineTooLong (and discarding the rest of
+// that line) if it exceeds max.
+func readLine(br *bufio.Reader, max int) (string, error) {
+	var sb strings.Builder
+	for {
+		chunk, isPrefix, err := br.ReadLine()
+		sb.Write(chunk)
+		if err != nil {
+			return sb.String(), err
+		}
+		if !isPrefix {
+			return sb.String(), nil
+		}
+		if sb.Len() > max {
+			// Drain the remainder of the oversized line.
+			for isPrefix {
+				_, isPrefix, err = br.ReadLine()
+				if err != nil {
+					return "", errLineTooLong
+				}
+			}
+			return "", errLineTooLong
+		}
+	}
 }
 
 // Sessions lists known session IDs.
@@ -168,10 +371,19 @@ func History(events []Event) []Turn {
 	return out
 }
 
-// FormatReplay renders events for `gcrab replay`.
+// FormatReplay renders events for `gcrab replay`. Sequence gaps are surfaced:
+// a missing seq means an event was lost, and hiding that would defeat the point
+// of an audit log.
 func FormatReplay(events []Event) string {
 	var b strings.Builder
+	var prev uint64
 	for _, ev := range events {
+		if ev.Seq != 0 && prev != 0 && ev.Seq != prev+1 {
+			fmt.Fprintf(&b, "         !! GAP: %d event(s) missing between seq %d and %d\n", ev.Seq-prev-1, prev, ev.Seq)
+		}
+		if ev.Seq != 0 {
+			prev = ev.Seq
+		}
 		ts := ev.Time.Format("15:04:05")
 		switch ev.Kind {
 		case UserMessage:
@@ -182,8 +394,14 @@ func FormatReplay(events []Event) string {
 			fmt.Fprintf(&b, "[%s]   -> tool %v: %s\n", ts, ev.Meta["tool"], ev.Text)
 		case ToolResult:
 			fmt.Fprintf(&b, "[%s]   <- result (%v): %s\n", ts, ev.Meta["status"], truncate(ev.Text, 300))
+		case ApprovalRequest:
+			fmt.Fprintf(&b, "[%s]   ?? approval requested (%v): %s\n", ts, ev.Meta["channel"], truncate(ev.Text, 200))
+		case ApprovalOutcome:
+			fmt.Fprintf(&b, "[%s]   !! approval %v (%v)\n", ts, ev.Meta["outcome"], ev.Meta["reason"])
 		case PolicyDecision:
 			fmt.Fprintf(&b, "[%s]   !! policy: %v — %s\n", ts, ev.Meta["decision"], ev.Text)
+		case ContextTrim:
+			fmt.Fprintf(&b, "[%s]   ✂  trim: %s\n", ts, ev.Text)
 		case ContextAssembled:
 			fmt.Fprintf(&b, "[%s]   ctx: %v tokens (budget %v, dropped %v turns)\n", ts, ev.Meta["tokens"], ev.Meta["budget"], ev.Meta["dropped_turns"])
 		case Error:

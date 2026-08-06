@@ -9,6 +9,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,6 +73,11 @@ type TelegramConfig struct {
 	// AllowedChatIDs is an allowlist. Empty list = deny everyone (safe default),
 	// not allow everyone.
 	AllowedChatIDs []int64 `json:"allowed_chat_ids"`
+	// AllowedUserIDs optionally restricts WHO may talk to the bot within an
+	// allowed chat. A chat ID for a group authorises the whole group, so
+	// without this every member of an allowlisted group is an operator — and
+	// an approver. Empty = any sender in an allowed chat.
+	AllowedUserIDs []int64 `json:"allowed_user_ids"`
 }
 
 type PolicyConfig struct {
@@ -86,9 +92,21 @@ type PolicyConfig struct {
 
 // DefaultDenySubstrings block obviously destructive or exfiltration-prone commands.
 // This is a backstop, not a security boundary; the security boundary is ExecMode + sandbox.
+//
+// These are ALWAYS evaluated. User-supplied Policy.DenySubstrings are ADDITIVE to
+// this list and cannot remove an entry — see policy.Engine.CheckExec.
 var DefaultDenySubstrings = []string{
-	"rm -rf /", "mkfs", ":(){", "dd if=/dev/zero", "> /dev/sda",
-	"chmod -R 777 /", "shutdown", "reboot",
+	// destructive filesystem
+	"rm -rf /", "rm -fr /", "rm -r -f /", "rm -f -r /",
+	"rm -rf ~", "rm -fr ~", "rm -rf $home", "rm -fr $home",
+	"mkfs", "find / -delete", "shred /dev/",
+	// raw device writes
+	"dd if=/dev/zero", "dd if=/dev/urandom", "dd if=/dev/random",
+	"of=/dev/sd", "of=/dev/nvme", "of=/dev/vd", "of=/dev/hd", "> /dev/sd",
+	// fork bomb / permission nukes / host control
+	":(){", "chmod -r 777 /", "chown -r", "shutdown", "reboot", "init 0", "init 6",
+	// credential theft targets
+	"/.ssh/id_", "authorized_keys",
 }
 
 // Default returns a safe, small-footprint configuration.
@@ -109,8 +127,15 @@ func Default() Config {
 			ContextBudgetTokens: 8000,
 			MaxOutputTokens:     1024,
 			MaxToolTurns:        8,
-			MemoryMaxBytes:      16 * 1024,
-			WorkspaceDir:        filepath.Join(home, ".gcrab", "workspace"),
+			// 4KB, not 16KB: memory may occupy at most a quarter of the budget
+			// (see ctxbudget.Compile). A 16KB file could never fit an 8K-token
+			// budget, so memory would silently never be injected.
+			MemoryMaxBytes: 4 * 1024,
+			// Deliberately OUTSIDE DataDir. If the workspace lived inside it,
+			// ".." from the workspace would be the directory holding config.json
+			// (API keys) and the session logs — one symlink away from total
+			// compromise. Validate() enforces that they stay disjoint.
+			WorkspaceDir: filepath.Join(home, ".gcrab-workspace"),
 		},
 		Telegram: TelegramConfig{Enabled: false},
 		Policy: PolicyConfig{
@@ -132,9 +157,19 @@ func Path() string {
 }
 
 // Load reads config from disk, applies env overrides, and validates.
+//
+// The file holds API keys and a bot token, so its mode is enforced here — not
+// merely reported by `gcrab doctor`. A group/world-readable config is refused.
 func Load() (Config, error) {
 	cfg := Default()
 	p := Path()
+	if fi, err := os.Stat(p); err == nil {
+		if m := fi.Mode().Perm(); m&0o077 != 0 {
+			return cfg, fmt.Errorf("config %s has mode %04o: it holds credentials and must not be group/world readable — run `chmod 600 %s`", p, m, p)
+		}
+	}
+	// #nosec G304 -- path is the operator-owned config location (GCRAB_CONFIG or
+	// ~/.gcrab/config.json); mode is verified above before reading.
 	b, err := os.ReadFile(p)
 	if err == nil {
 		if err := json.Unmarshal(b, &cfg); err != nil {
@@ -150,6 +185,17 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
+// hostIs reports whether rawURL's host is exactly want (or a subdomain of it).
+// A substring test would hand credentials to https://evil.example.com/openrouter.ai.
+func hostIs(rawURL, want string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == want || strings.HasSuffix(h, "."+want)
+}
+
 func applyEnv(c *Config) {
 	if v := os.Getenv("GCRAB_ANTHROPIC_API_KEY"); v != "" {
 		c.Anthropic.APIKey = v
@@ -160,8 +206,10 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("GCRAB_OPENAI_COMPAT_API_KEY"); v != "" {
 		c.OpenAI.APIKey = v
 	}
+	// Only release the OpenRouter key to OpenRouter itself. Host must match
+	// exactly (or be a subdomain) — never a substring of the whole URL.
 	if v := os.Getenv("OPENROUTER_API_KEY"); v != "" && c.OpenAI.APIKey == "" &&
-		strings.Contains(c.OpenAI.BaseURL, "openrouter.ai") {
+		hostIs(c.OpenAI.BaseURL, "openrouter.ai") {
 		c.OpenAI.APIKey = v
 	}
 	if v := os.Getenv("GCRAB_TELEGRAM_BOT_TOKEN"); v != "" {
@@ -190,7 +238,37 @@ func (c *Config) Validate() error {
 	if c.Agent.MaxToolTurns < 1 || c.Agent.MaxToolTurns > 50 {
 		return fmt.Errorf("agent.max_tool_turns must be 1..50")
 	}
+	if c.Agent.MemoryMaxBytes < 0 {
+		return fmt.Errorf("agent.memory_max_bytes must be >= 0")
+	}
+	// Memory may occupy at most a quarter of the budget; a larger cap means
+	// memory can never be injected at all, which would fail silently.
+	if maxMem := c.Agent.ContextBudgetTokens / 4 * 4; c.Agent.MemoryMaxBytes > maxMem {
+		return fmt.Errorf("agent.memory_max_bytes (%d) exceeds a quarter of the context budget (%d bytes); memory would never fit in a prompt",
+			c.Agent.MemoryMaxBytes, maxMem)
+	}
+	// The workspace is model-writable; the data dir holds credentials and the
+	// audit log. They must not overlap in EITHER direction, or a single symlink
+	// (or a plain relative path) turns file tools into a config/log rewriter.
+	ws, err := filepath.Abs(c.Agent.WorkspaceDir)
+	if err != nil {
+		return fmt.Errorf("agent.workspace_dir: %w", err)
+	}
+	dd, err := filepath.Abs(c.DataDir)
+	if err != nil {
+		return fmt.Errorf("data_dir: %w", err)
+	}
+	if ws == dd || isWithin(ws, dd) || isWithin(dd, ws) {
+		return fmt.Errorf("agent.workspace_dir (%s) and data_dir (%s) must be disjoint: "+
+			"the workspace is model-writable and the data dir holds credentials and the event log", ws, dd)
+	}
 	return nil
+}
+
+// isWithin reports whether child is inside parent (not merely prefixed by it:
+// /a/workspace-evil is NOT within /a/workspace).
+func isWithin(child, parent string) bool {
+	return strings.HasPrefix(child, parent+string(filepath.Separator))
 }
 
 // Save writes config with 0600 permissions (secrets live here).
