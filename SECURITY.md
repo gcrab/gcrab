@@ -1,0 +1,79 @@
+# Security Policy
+
+gcrab is an agent that runs shell commands on your machine on behalf of a
+language model. Its security properties are the product, so they are stated
+precisely here — including what they do **not** cover.
+
+## Reporting a vulnerability
+
+Use [private vulnerability reporting](https://github.com/gcrab/gcrab/security/advisories/new)
+on this repository. Please do not open a public issue for an exploitable
+finding.
+
+Include the version (`gcrab version`), your `exec_mode`, and ideally a failing
+test — the repo already has a suite for exactly this (see below).
+
+Expect an initial response within 7 days.
+
+## Threat model
+
+**The model is assumed hostile.** Tool results — web pages, file contents,
+command output — are fed back into the prompt, so anything the model emits may
+be attacker-controlled. Every boundary below is designed on that assumption.
+
+What gcrab defends:
+
+| Boundary | Guarantee |
+|---|---|
+| Approvals | Out-of-band. Telegram approvals are bound to the requesting chat and correlated by a per-request nonce; terminal approvals discard buffered input first. Nothing the model outputs can satisfy one. |
+| exec | Policy-checked in every mode. The destructive-command and remote-code-execution backstop is the union of built-ins and operator rules — config is additive and cannot shrink it. |
+| exec environment | Minimal env; gcrab's own API keys are never inherited by a child process. |
+| exec lifetime | Own process group, SIGKILLed on timeout and after exit; output bounded as it streams. |
+| File tools | Jailed to the workspace: lexical containment, no symlink components, `O_NOFOLLOW`. The workspace must be disjoint from the data directory. |
+| Channels | Deny-by-default allowlist; an empty allowlist refuses to start. `allowed_user_ids` gates individuals inside a group. |
+| Event log | Append-only, sequence-numbered; gaps are reported at replay. Write failures abort the turn rather than continuing unlogged. |
+| Secrets | Config enforced at mode 0600 on load; the Telegram bot token is redacted from every logged error. |
+
+What gcrab does **not** defend:
+
+- **`exec` is not sandboxed.** A command approved by the operator can read
+  anything the gcrab user can read. `cmd.Dir` is the workspace, but that is a
+  working directory, not a jail. The boundary is `exec_mode` + the backstop +
+  your approval. Container and SSH backends are planned for v0.5.
+- **The event log is not tamper-evident against an attacker who already has
+  filesystem access.** Sequence numbers detect loss, not forgery. Hash-chained
+  events are a v1.0 item.
+- **gcrab is single-operator.** It is not a multi-tenant boundary. Run one
+  instance per trust domain.
+- **Token counts are estimates**, biased high deliberately. The budget is a
+  safety ceiling, not billing-grade accounting.
+
+## Hardening recommendations
+
+Use the shipped systemd unit (`deploy/gcrab.service`), and consider adding:
+
+```ini
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+```
+
+Keep `exec_mode: "ask"` unless you have a sandbox around gcrab itself. Set
+`allowed_user_ids` if the bot is in any group chat.
+
+## Security regression suite
+
+Every vulnerability found in the 2026-08 audit has a proof-of-concept test that
+failed before the fix and passes after:
+
+```sh
+go test -tags=audit ./...   # exploit suite
+go test -race ./...         # full suite incl. concurrency
+```
+
+The audit report, including the exploits and their fixes, is public at
+[`docs/SECURITY-AUDIT-2026-08-05.md`](docs/SECURITY-AUDIT-2026-08-05.md). CI
+runs both suites plus `staticcheck`, `gosec`, `govulncheck`, and CodeQL on
+every push.

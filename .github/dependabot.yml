@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # gcrab has zero runtime dependencies by design, so this exists to keep the
+  # toolchain and CI actions current rather than to chase a dependency tree.
+  - package-ecosystem: gomod
+    directory: "/"
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
