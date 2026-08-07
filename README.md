@@ -2,9 +2,24 @@
 
 **A small, safe, replayable self-hosted AI agent.**
 
+[![ci](https://github.com/gcrab/gcrab/actions/workflows/ci.yml/badge.svg)](https://github.com/gcrab/gcrab/actions/workflows/ci.yml)
+[![go report](https://goreportcard.com/badge/github.com/gcrab/gcrab)](https://goreportcard.com/report/github.com/gcrab/gcrab)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Single static Go binary. Zero dependencies. Runs on a 512MB VPS. Talks to you on Telegram or the terminal. Every action it takes is written to a linear, replayable event log you can read.
 
 gcrab exists because the big self-hosted agents got heavy: multi-hundred-MB installs, 15–20K tokens injected per request, silent context compaction, approval prompts a model can talk its way past, and channel daemons that drop or misroute messages. gcrab is the opposite bet — a narrow-waist kernel that does less, predictably.
+
+> **Security is the product, so it is audited in public.** gcrab has been through a
+> full adversarial audit — [read the report](docs/SECURITY-AUDIT-2026-08-05.md).
+> Every finding is fixed, and every one has a proof-of-concept test that failed
+> before the fix and runs in CI ever since, so a regression breaks the build
+> instead of shipping. `staticcheck`, `gosec`, `govulncheck`, CodeQL, and the
+> race detector run on every push.
+>
+> An agent that executes shell commands for a language model should be able to
+> show you its scars. [`SECURITY.md`](SECURITY.md) states the threat model,
+> including what gcrab deliberately does **not** defend.
 
 ## Design principles
 
