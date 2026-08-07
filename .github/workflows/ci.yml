@@ -24,7 +24,7 @@ jobs:
     name: test (go ${{ matrix.go }})
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
           cache: true
@@ -58,7 +58,7 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           # The analyzers themselves require a recent toolchain (staticcheck
           # 0.7 needs >= 1.25); this does not change gcrab's own 1.22 floor,
