@@ -238,6 +238,12 @@ func (c *Config) Validate() error {
 	if c.Agent.MaxToolTurns < 1 || c.Agent.MaxToolTurns > 50 {
 		return fmt.Errorf("agent.max_tool_turns must be 1..50")
 	}
+	// A single response larger than the whole context budget blows the ceiling
+	// in one round, before any compaction can help. Require headroom.
+	if c.Agent.MaxOutputTokens >= c.Agent.ContextBudgetTokens {
+		return fmt.Errorf("agent.max_output_tokens (%d) must be less than agent.context_budget_tokens (%d)",
+			c.Agent.MaxOutputTokens, c.Agent.ContextBudgetTokens)
+	}
 	if c.Agent.MemoryMaxBytes < 0 {
 		return fmt.Errorf("agent.memory_max_bytes must be >= 0")
 	}

@@ -98,15 +98,30 @@ func (e *Engine) CheckExec(command string) (Decision, string, string) {
 	}
 }
 
-// interpreters are binaries that execute code read from stdin or a file.
-// Piping downloaded content into any of them is remote code execution; the
-// original implementation only knew about shells, so `curl x | python3` passed.
-var interpreters = map[string]bool{
+// shells execute arbitrary bytes fed on stdin, so piping ANYTHING into one is
+// the classic "run untrusted bytes" vector and is always blocked on a pipe.
+var shells = map[string]bool{
 	"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "csh": true,
 	"tcsh": true, "fish": true, "ash": true, "busybox": true,
+}
+
+// interpreters run a script file (or stdin). Running a DOWNLOADED file through
+// one is remote code execution. Shells are a subset. Deliberately excludes
+// data tools like awk/sed: they need a specific -f/-e flag to execute a file,
+// and treating them as interpreters false-positives on legitimate data
+// processing (`awk '{...}' downloaded.csv`).
+var interpreters = map[string]bool{
 	"python": true, "python2": true, "python3": true, "perl": true, "ruby": true,
 	"node": true, "nodejs": true, "deno": true, "bun": true, "php": true, "lua": true,
 	"osascript": true, "pwsh": true, "powershell": true,
+	"rscript": true, "tclsh": true, "wish": true, "expect": true,
+	"jjs": true, "rhino": true, "groovy": true, "scala": true, "julia": true,
+}
+
+func init() {
+	for s := range shells {
+		interpreters[s] = true
+	}
 }
 
 // downloaders fetch remote content.
@@ -114,24 +129,58 @@ var downloaders = map[string]bool{
 	"curl": true, "wget": true, "fetch": true, "aria2c": true, "httpie": true, "http": true,
 }
 
+// flagWrappers run the command that follows, after their own flags (which never
+// take a separate positional argument here). VAR=value prefixes are handled
+// separately in leadingBinary.
+var flagWrappers = map[string]bool{
+	"sudo": true, "env": true, "nohup": true, "time": true, "doas": true,
+	"nice": true, "stdbuf": true, "setsid": true, "command": true, "exec": true,
+	"xargs": true, "unbuffer": true, "watch": true, "ionice": true,
+}
+
+// argWrappers consume exactly one positional argument (a duration, lock file,
+// priority, or CPU mask) before the command they run. Without this, a pipe into
+// `timeout 30 sh` or `flock /tmp/l bash` read the wrapper as the target and let
+// the shell through.
+var argWrappers = map[string]bool{
+	"timeout": true, "flock": true, "chrt": true, "taskset": true,
+}
+
 // fetchesAndExecutes detects remote-code-execution shapes. Returns a reason, or
-// "" if the command looks clean. Covers three families the original missed:
+// "" if the command looks clean.
 //
-//	curl x | sh                (pipe into an interpreter — was partly covered)
-//	curl x -o /tmp/a && sh a   (download, then execute — no pipe at all)
-//	eval "$(curl x)"           (command substitution — no pipe at all)
+//	curl x | sh                     pipe into a shell (any pipe RHS shell)
+//	curl x | python3                pipe FETCHED bytes into an interpreter
+//	curl x -o /tmp/a && sh /tmp/a   download, then run the downloaded file
+//	eval "$(curl x)"                execute command substitution of a fetch
+//
+// It deliberately does NOT block piping local data into an interpreter
+// (`cat data | python3 script.py`) or fetching data then running a LOCAL script
+// (`wget data.csv && python3 analyze.py data.csv`) — those are ordinary work.
 func fetchesAndExecutes(cmd string) string {
-	// 1. Pipe into an interpreter.
+	// 1. Pipe stages. The danger is piping bytes into an interpreter that reads
+	//    its PROGRAM from stdin (no script-file argument): the piped bytes become
+	//    code. Piping into `python3 script.py` is fine — the pipe is data for a
+	//    local script. A stdin-program shell is always blocked (classic
+	//    run-arbitrary-bytes vector); a stdin-program non-shell is blocked when
+	//    fetched content is flowing into it.
 	if segs := strings.Split(cmd, "|"); len(segs) > 1 {
+		upstreamFetch := hasDownloader(segs[0])
 		for _, seg := range segs[1:] {
-			if bin := leadingBinary(seg); interpreters[bin] {
-				return "pipe-to-interpreter (" + bin + ") is always blocked"
+			bin, isShell, stdinProgram := pipeTarget(seg)
+			if stdinProgram && isShell {
+				return "pipe-to-shell (" + bin + ") reading its program from stdin is always blocked"
+			}
+			if stdinProgram && upstreamFetch {
+				return "piping downloaded content into " + bin + " is always blocked"
+			}
+			if hasDownloader(seg) {
+				upstreamFetch = true
 			}
 		}
 	}
 
-	// 2. Command substitution or process substitution wrapping a downloader.
-	//    $(curl ...), `curl ...`, <(curl ...)
+	// 2. Command/process substitution wrapping a downloader: $(curl), `curl`, <(curl).
 	for _, open := range []string{"$(", "`", "<("} {
 		i := 0
 		for {
@@ -146,12 +195,29 @@ func fetchesAndExecutes(cmd string) string {
 		}
 	}
 
-	// 3. A downloader and an interpreter both present in a chained command
-	//    (";", "&&", "||", newline). This is the download-then-run shape.
-	if hasDownloader(cmd) {
-		for _, seg := range splitChain(cmd) {
-			if bin := leadingBinary(seg); interpreters[bin] && !hasDownloader(seg) {
-				return "download-then-execute sequence is always blocked"
+	// 3. Download-then-run: a downloader writes a file, and a later stage runs
+	//    THAT file through an interpreter. Tracking the target filename avoids
+	//    blocking the common "fetch data, run a local script on it" pattern.
+	//    Targets are gathered per chain-segment so shell separators (`;`, `&&`)
+	//    don't stick to the filename token.
+	chain := splitChain(cmd)
+	var targets []string
+	for _, seg := range chain {
+		targets = append(targets, downloadTargets(seg)...)
+	}
+	if len(targets) > 0 {
+		for _, seg := range chain {
+			if !interpreters[leadingBinary(seg)] {
+				continue
+			}
+			script := interpreterScript(seg)
+			if script == "" {
+				continue
+			}
+			for _, t := range targets {
+				if sameFile(script, t) {
+					return "running a downloaded file (" + script + ") is always blocked"
+				}
 			}
 		}
 	}
@@ -163,40 +229,147 @@ func splitChain(cmd string) []string {
 	return strings.Split(r.Replace(cmd), "\n")
 }
 
+func fields(s string) []string { return strings.Fields(s) }
+
+func clean(f string) string { return basename(strings.Trim(f, "\"'`()$<>{}")) }
+
 func hasDownloader(s string) bool {
-	for _, f := range strings.Fields(s) {
-		if downloaders[basename(strings.Trim(f, "\"'`()$<>"))] {
+	for _, f := range fields(s) {
+		if downloaders[clean(f)] {
 			return true
 		}
 	}
 	return false
 }
 
-// leadingBinary returns the basename of the first word of a command segment,
-// unwrapping common prefixes like sudo/env/nohup/time and any VAR=value
-// assignments, so "sudo /bin/sh" and "FOO=1 python3" both resolve correctly.
-func leadingBinary(seg string) string {
-	fields := strings.Fields(seg)
-	for len(fields) > 0 {
-		bin := basename(strings.Trim(fields[0], "\"'`()$<>{}"))
-		switch {
-		case bin == "":
-			fields = fields[1:]
-		case strings.Contains(fields[0], "=") && !strings.HasPrefix(fields[0], "="):
-			fields = fields[1:] // VAR=value prefix
-		case bin == "sudo" || bin == "env" || bin == "nohup" || bin == "time" ||
-			bin == "doas" || bin == "nice" || bin == "stdbuf" || bin == "setsid" ||
-			bin == "xargs" || bin == "command" || bin == "exec":
-			fields = fields[1:]
-			// skip flags belonging to the wrapper
-			for len(fields) > 0 && strings.HasPrefix(fields[0], "-") {
-				fields = fields[1:]
+// pipeTarget inspects a pipe-RHS segment. It returns the interpreter binary it
+// resolves to, whether that is a shell, and whether the interpreter will read
+// its PROGRAM from stdin (no script-file argument and no inline -c/-e code) —
+// which is the only case where the piped bytes become executable code.
+func pipeTarget(seg string) (bin string, isShell, stdinProgram bool) {
+	fs := unwrap(fields(seg))
+	if len(fs) == 0 {
+		return "", false, false
+	}
+	b := clean(fs[0])
+	if !interpreters[b] {
+		return "", false, false
+	}
+	for _, f := range fs[1:] {
+		if strings.HasPrefix(f, "-") {
+			switch f {
+			case "-c", "-e", "--eval":
+				return b, shells[b], false // inline code; pipe is data
 			}
-		default:
-			return bin
+			continue // other flags (e.g. -s, -q) don't name a file
+		}
+		return b, shells[b], false // positional script file; pipe is data
+	}
+	return b, shells[b], true // nothing to run but stdin
+}
+
+// downloadTargets returns the output filenames a downloader in seg writes to
+// (-o F, -O F, --output F, --output=F, and > F / >> F redirections). Call it on
+// a single chain segment so shell separators are already stripped.
+func downloadTargets(seg string) []string {
+	if !hasDownloader(seg) {
+		return nil
+	}
+	var out []string
+	fs := fields(seg)
+	for i := 0; i < len(fs); i++ {
+		f := fs[i]
+		switch {
+		case f == "-o" || f == "-O" || f == "--output":
+			if i+1 < len(fs) {
+				out = append(out, clean(fs[i+1]))
+			}
+		case strings.HasPrefix(f, "--output="):
+			out = append(out, clean(strings.TrimPrefix(f, "--output=")))
+		case f == ">" || f == ">>":
+			if i+1 < len(fs) {
+				out = append(out, clean(fs[i+1]))
+			}
+		case strings.HasPrefix(f, ">"):
+			out = append(out, clean(strings.TrimLeft(f, ">")))
 		}
 	}
+	return out
+}
+
+// interpreterScript returns the script-file argument an interpreter segment
+// runs: the first non-flag token after the interpreter binary. Returns "" for
+// inline code (`-c`, `-e`) or a REPL, which cannot name a downloaded file.
+func interpreterScript(seg string) string {
+	fs := fields(seg)
+	fs = unwrap(fs)
+	if len(fs) == 0 || !interpreters[clean(fs[0])] {
+		return ""
+	}
+	for _, f := range fs[1:] {
+		if strings.HasPrefix(f, "-") {
+			if f == "-c" || f == "-e" || f == "--eval" || f == "-" {
+				return "" // inline code / stdin, not a file
+			}
+			continue
+		}
+		return clean(f)
+	}
 	return ""
+}
+
+func sameFile(a, b string) bool {
+	return a != "" && b != "" && (a == b || basename(a) == basename(b))
+}
+
+// unwrap strips VAR=value prefixes and wrapper commands, returning the fields
+// starting at the actually-executed binary.
+func unwrap(fs []string) []string {
+	for len(fs) > 0 {
+		f := fs[0]
+		bin := clean(f)
+		switch {
+		case bin == "":
+			fs = fs[1:]
+		case strings.Contains(f, "=") && !strings.HasPrefix(f, "="):
+			fs = fs[1:] // VAR=value prefix
+		case flagWrappers[bin]:
+			fs = fs[1:]
+			for len(fs) > 0 && strings.HasPrefix(fs[0], "-") {
+				fs = fs[1:]
+			}
+		case argWrappers[bin]:
+			fs = fs[1:]
+			for len(fs) > 0 && strings.HasPrefix(fs[0], "-") {
+				// A few wrapper flags take their own value (timeout -s SIG /
+				// -k DUR, flock -w SEC / -E CODE); consume it so it isn't
+				// mistaken for the wrapper's positional.
+				takesValue := map[string]bool{"-s": true, "-k": true, "-w": true, "-E": true}
+				f := fs[0]
+				fs = fs[1:]
+				if takesValue[f] && len(fs) > 0 && !strings.HasPrefix(fs[0], "-") {
+					fs = fs[1:]
+				}
+			}
+			if len(fs) > 0 {
+				fs = fs[1:] // the one positional (duration/file/mask)
+			}
+		default:
+			return fs
+		}
+	}
+	return fs
+}
+
+// leadingBinary returns the basename of the actually-executed binary of a
+// segment, unwrapping VAR=value prefixes and wrapper commands so "sudo sh",
+// "timeout 30 bash", and "FOO=1 python3" all resolve to the real target.
+func leadingBinary(seg string) string {
+	fs := unwrap(fields(seg))
+	if len(fs) == 0 {
+		return ""
+	}
+	return clean(fs[0])
 }
 
 func basename(s string) string {

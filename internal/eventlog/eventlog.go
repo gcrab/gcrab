@@ -123,6 +123,15 @@ func Open(dataDir, session string) (*Log, error) {
 		return l, nil
 	}
 
+	// Heal a torn tail: if a previous run crashed mid-write, the file ends with
+	// a partial line (no newline). Appending onto it would concatenate the next
+	// event with the fragment, corrupting BOTH — and because that corruption is
+	// then mid-file, Read would reject the whole session on every later turn.
+	// Drop the incomplete trailing line (it was never durably an event).
+	if err := healTornTail(path); err != nil {
+		return nil, err
+	}
+
 	// #nosec G304 -- session id passed through sanitizeSession (allowlist of
 	// [A-Za-z0-9:_-]), so the path cannot leave dataDir/sessions.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -137,19 +146,91 @@ func Open(dataDir, session string) (*Log, error) {
 	return l, nil
 }
 
+// healTornTail truncates a trailing partial line (a crash mid-write leaves one
+// with no newline) so the next append lands cleanly on its own line.
+func healTornTail(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600) // #nosec G304 -- sanitized; see Open.
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return err
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], fi.Size()-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil // clean tail
+	}
+	// Find the last newline and truncate just after it (drops the partial line).
+	const win = 8 << 20
+	start := fi.Size() - win
+	if start < 0 {
+		start = 0
+	}
+	buf := make([]byte, fi.Size()-start)
+	if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
+		return err
+	}
+	if nl := lastIndexByte(buf, '\n'); nl >= 0 {
+		return f.Truncate(start + int64(nl) + 1)
+	}
+	if start == 0 {
+		return f.Truncate(0) // the entire file is one torn line
+	}
+	return nil // torn line longer than the window; leave it (best effort)
+}
+
+func lastIndexByte(b []byte, c byte) int {
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] == c {
+			return i
+		}
+	}
+	return -1
+}
+
 // lastSeq returns the highest sequence number already recorded, or 0.
+//
+// Sequence numbers are assigned monotonically and appended in order, so the max
+// is on the last complete line. This reads only the file's tail rather than the
+// whole log — O(1) instead of O(filesize) — which matters because Open holds a
+// process-global lock and the kernel opens the log once per turn.
 func lastSeq(path string) uint64 {
-	evs, _, err := read(path)
+	f, err := os.Open(path) // #nosec G304 -- path built from sanitizeSession; see Open.
 	if err != nil {
 		return 0
 	}
-	var max uint64
-	for _, e := range evs {
-		if e.Seq > max {
-			max = e.Seq
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return 0
+	}
+	const tail = 64 * 1024
+	start := fi.Size() - tail
+	if start < 0 {
+		start = 0
+	}
+	buf := make([]byte, fi.Size()-start)
+	if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
+		return 0
+	}
+	// Scan complete lines within the tail from the end; take the first that
+	// parses (the last complete event). A torn final line is skipped.
+	lines := strings.Split(strings.TrimRight(string(buf), "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		var ev Event
+		if json.Unmarshal([]byte(lines[i]), &ev) == nil {
+			return ev.Seq
 		}
 	}
-	return max
+	return 0
 }
 
 // Append writes one event. Errors are returned, never swallowed: a log that
@@ -378,8 +459,15 @@ func FormatReplay(events []Event) string {
 	var b strings.Builder
 	var prev uint64
 	for _, ev := range events {
-		if ev.Seq != 0 && prev != 0 && ev.Seq != prev+1 {
-			fmt.Fprintf(&b, "         !! GAP: %d event(s) missing between seq %d and %d\n", ev.Seq-prev-1, prev, ev.Seq)
+		if ev.Seq != 0 && prev != 0 {
+			switch {
+			case ev.Seq > prev+1:
+				fmt.Fprintf(&b, "         !! GAP: %d event(s) missing between seq %d and %d\n", ev.Seq-prev-1, prev, ev.Seq)
+			case ev.Seq <= prev:
+				// Not a gap; a duplicate or regressed seq. Only two processes
+				// sharing one data_dir (or a hand-edited log) produce this.
+				fmt.Fprintf(&b, "         !! OUT-OF-ORDER: seq %d follows seq %d (log may have multiple writers)\n", ev.Seq, prev)
+			}
 		}
 		if ev.Seq != 0 {
 			prev = ev.Seq

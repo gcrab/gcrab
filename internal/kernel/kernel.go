@@ -110,6 +110,18 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		fitted, used, trims := ctxbudget.FitMessages(compiled.System, msgs, k.cfg.Agent.ContextBudgetTokens)
 		logTrims(elog, trims)
 
+		// Backstop: the ceiling is a guarantee, so trust nothing. If the
+		// compiler could not get the prompt under budget (a pathological turn),
+		// stop rather than send an over-budget request. This makes any future
+		// "some component wasn't trimmed" gap a safe failure, not a breach.
+		if used > k.cfg.Agent.ContextBudgetTokens {
+			_ = elog.Append(eventlog.Error, "context budget exceeded after compaction; stopping turn", map[string]any{
+				"tokens": used, "budget": k.cfg.Agent.ContextBudgetTokens,
+			})
+			finalText += "\n[stopped: could not fit the conversation within the context budget]"
+			break
+		}
+
 		if err := elog.Append(eventlog.ProviderRequest, "", map[string]any{
 			"provider": k.prov.Name(), "messages": len(fitted), "tokens": used, "budget": k.cfg.Agent.ContextBudgetTokens, "turn": turn,
 		}); err != nil {

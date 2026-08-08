@@ -159,3 +159,75 @@ Honest scope notes, not defects:
 - **Token counts are estimates**, deliberately biased high. Exact accounting needs a real tokenizer per model; the budget is a safety ceiling, not billing.
 - **The event log is not tamper-evident against an attacker who already has the file.** Sequence numbers detect *loss*, not forgery. Signed/hash-chained events are a v1.0 item.
 - **`fsync` is off by default** for VPS disk longevity; enable per-log with `SetSync(true)` if power-loss durability matters more.
+
+---
+
+# Round 2 — Audit of the Remediation (2026-08-06)
+
+Fixes are where fresh bugs hide, so the round-1 remediation was itself audited
+adversarially. Eight findings survived two independent verifiers. All are now
+fixed, each with a regression test under `-tags=audit`. The pattern was
+instructive: the round-1 fixes enforced the *shape* of each promise but left
+reachable gaps, and three introduced new bugs.
+
+### Fixed
+
+- **H1 — context budget bypass via tool-call inputs.** `estimateMessage`
+  counted `ToolUses.Input`, but no reduction loop shrank it, so a model emitting
+  a large tool argument (e.g. `write_file` with a huge body) grew the transcript
+  past the ceiling every round. `FitMessages` now shrinks all three counted
+  components (tool results, **tool-call inputs**, text), and the kernel refuses
+  to call the provider when the compiled prompt is still over budget
+  (`kernel.go` backstop). *Guards:* `TestFitMessagesTrimsToolUseInputs`,
+  `TestFitMessagesConvergesUnderPressure`, `TestFitMessagesPreservesPairing`.
+- **H2 — dead "last resort" truncation.** The newest-message truncation could
+  never fire (the first loop had already stubbed those outcomes), so a
+  pathological single round could return over budget. Replaced with a two-sweep
+  reducer that includes the newest message as a last resort and provably
+  converges. Backed by the kernel guard.
+- **H3 — RCE bypass via wrappers.** `curl … | timeout 30 sh`,
+  `… | flock /tmp/l bash`, `… | taskset 0x1 sh` slipped through because
+  `leadingBinary` did not unwrap arg-consuming wrappers. Added `timeout`, `flock`,
+  `chrt`, `taskset`, `watch`, `unbuffer`, `ionice` (and their value-taking flags)
+  to the unwrap logic. *Guard:* `TestBlocksAllRCEShapes`.
+- **H4 — interpreter denylist gaps.** Added `Rscript`, `tclsh`, `wish`,
+  `expect`, `jjs`, `rhino`, `groovy`, `scala`, `julia`. (Data tools like `awk`/
+  `sed` are deliberately excluded — they need a `-f` flag to execute a file and
+  including them false-positives on data processing.)
+- **H5 — watcher dropped alerts.** `gcrab-watch.sh` marked an item "seen" before
+  sending, and `notify` swallowed curl failures, so a transient Telegram failure
+  dropped the alert permanently (including security-advisory alerts). Now
+  `deliver` marks only after a confirmed `{"ok":true}` response; failures retry
+  next tick. Also moved the bot token off curl's argv (via `-K -` stdin config)
+  so it no longer appears in world-readable `/proc/<pid>/cmdline`.
+- **M1 — false-positive blocking legitimate pipelines.** Round 1 broadened
+  pipe-to-shell into pipe-to-any-interpreter, which blocked ordinary
+  `cat data.txt | python3 script.py`. The rule is now precise: a pipe into an
+  interpreter is RCE only when the interpreter reads its *program* from stdin
+  (no script-file argument); piping data into a local script is allowed. *Guard:*
+  `TestNoFalsePositivesOnLegitCommands`.
+- **M2 — O(filesize) scan under a global lock every turn.** `lastSeq` re-read
+  the entire log while holding the process-global `openMu`, and the kernel opens
+  the log every turn — O(n²) per session plus cross-session head-of-line
+  blocking. Now reads only the file tail (seq is monotonic, so the max is on the
+  last line) — O(1). *Guard:* `TestLastSeqResumesFromLargeLog`.
+- **L1 — replay underflow.** `FormatReplay` computed `ev.Seq - prev - 1` as
+  uint64, wrapping to a 20-digit number on a non-increasing seq. Now reports a
+  gap only when strictly greater, and flags regressed/duplicate seqs as
+  out-of-order. *Guard:* `TestReplayNoUnderflowOnRegressedSeq`.
+
+### Also fixed (found while fixing the above)
+
+- **Self-healing torn tail.** A crash mid-`Append` left a newline-less partial
+  line; the next append concatenated onto it, corrupting both — and since that
+  corruption was then mid-file, `Read` rejected the whole session on every later
+  turn, bricking it. `Open` now truncates an incomplete trailing line before
+  appending. *Guard:* `TestLastSeqToleratesTornTail`.
+- **Config validation:** `max_output_tokens` must be less than
+  `context_budget_tokens`, so a single response cannot blow the ceiling in one
+  round.
+
+### Verification
+
+`go vet`, `staticcheck`, `gosec`, `govulncheck` clean; `go test -race ./...`
+green across all 7 packages; the `-tags=audit` exploit suite passes.

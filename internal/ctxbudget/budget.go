@@ -149,9 +149,17 @@ const stub = "[trimmed to fit context budget]"
 // with max_tool_turns.
 //
 // Messages are never DROPPED, because a tool_result must keep its matching
-// tool_use or the provider rejects the request. Instead, the oldest tool
-// outputs and assistant texts are progressively replaced with a stub until the
-// prompt fits — structure preserved, tokens bounded.
+// tool_use or the provider rejects the request. Instead the reducible
+// components — tool-result contents, tool-CALL inputs, and assistant/user text —
+// are progressively replaced with a stub, oldest first, until the prompt fits.
+// Structure (roles, tool-use/tool-result IDs) is always preserved.
+//
+// Every component that estimateMessage COUNTS must be reducible here, or the
+// ceiling can be bypassed by growing whatever is counted-but-not-trimmed. The
+// round-1 version trimmed contents and text but not tool-call inputs, so a model
+// emitting a large tool-call argument (e.g. write_file with a huge body) grew
+// the transcript without bound. The kernel additionally refuses to call the
+// provider if this function still reports over budget — a hard backstop.
 func FitMessages(system string, msgs []provider.Message, budget int) ([]provider.Message, int, []Trim) {
 	avail := budget - EstimateTokens(system)
 	if avail < 0 {
@@ -171,73 +179,94 @@ func FitMessages(system string, msgs []provider.Message, budget int) ([]provider
 	copy(out, msgs)
 	var trims []Trim
 
-	// Oldest first: shrink tool outcomes, which dominate the growth.
-	for i := 0; i < len(out) && total > avail; i++ {
-		if len(out[i].ToolOutcomes) == 0 {
-			continue
+	// Two sweeps over the three reducible component kinds, most impactful first
+	// (tool results, then tool-call inputs, then text). The first sweep spares
+	// the most recent message so the live turn stays intact when possible; the
+	// second includes it as a last resort. Every reducer is monotonic (only
+	// shrinks) so total strictly decreases and the loop converges.
+	for _, spareLast := range []bool{true, false} {
+		hi := len(out)
+		if spareLast {
+			hi = len(out) - 1
 		}
-		outcomes := make([]provider.ToolOutcome, len(out[i].ToolOutcomes))
-		copy(outcomes, out[i].ToolOutcomes)
-		for j := range outcomes {
-			if total <= avail || len(outcomes[j].Content) <= len(stub) {
-				continue
-			}
-			before := EstimateTokens(outcomes[j].Content)
-			outcomes[j].Content = stub
-			after := EstimateTokens(stub)
-			total -= before - after
-			trims = append(trims, Trim{What: "tool_result",
-				Detail: fmt.Sprintf("older tool result %s replaced with a stub", outcomes[j].ID),
-				Tokens: before - after})
+		for i := 0; i < hi && total > avail; i++ {
+			total = shrinkOutcomes(&out[i], total, &trims)
 		}
-		out[i].ToolOutcomes = outcomes
-	}
-
-	// Still over: shrink older assistant prose (keep the most recent turn intact).
-	for i := 0; i < len(out)-1 && total > avail; i++ {
-		if out[i].Text == "" || len(out[i].Text) <= len(stub) {
-			continue
+		for i := 0; i < hi && total > avail; i++ {
+			total = shrinkToolUses(&out[i], total, &trims)
 		}
-		before := EstimateTokens(out[i].Text)
-		out[i].Text = stub
-		total -= before - EstimateTokens(stub)
-		trims = append(trims, Trim{What: "assistant_text",
-			Detail: "older assistant text replaced with a stub", Tokens: before - EstimateTokens(stub)})
-	}
-
-	// Last resort: truncate the newest message's tool outputs too, so the hard
-	// ceiling holds even in a pathological single round.
-	if total > avail {
-		last := len(out) - 1
-		if last >= 0 && len(out[last].ToolOutcomes) > 0 {
-			outcomes := make([]provider.ToolOutcome, len(out[last].ToolOutcomes))
-			copy(outcomes, out[last].ToolOutcomes)
-			for j := range outcomes {
-				if total <= avail {
-					break
-				}
-				over := total - avail
-				keepChars := len(outcomes[j].Content) - over*4
-				if keepChars < 200 {
-					keepChars = 200
-				}
-				if keepChars >= len(outcomes[j].Content) {
-					continue
-				}
-				before := EstimateTokens(outcomes[j].Content)
-				outcomes[j].Content = truncateRunes(outcomes[j].Content, keepChars) + "\n" + stub
-				after := EstimateTokens(outcomes[j].Content)
-				total -= before - after
-				trims = append(trims, Trim{What: "tool_result",
-					Detail: fmt.Sprintf("newest tool result %s truncated to fit budget", outcomes[j].ID),
-					Tokens: before - after})
-			}
-			out[last].ToolOutcomes = outcomes
+		for i := 0; i < hi && total > avail; i++ {
+			total = shrinkText(&out[i], total, &trims)
+		}
+		if total <= avail {
+			break
 		}
 	}
 
 	return out, total + EstimateTokens(system), trims
 }
+
+// shrinkOutcomes stubs every oversized tool-result content in m.
+func shrinkOutcomes(m *provider.Message, total int, trims *[]Trim) int {
+	if len(m.ToolOutcomes) == 0 {
+		return total
+	}
+	outcomes := make([]provider.ToolOutcome, len(m.ToolOutcomes))
+	copy(outcomes, m.ToolOutcomes)
+	for j := range outcomes {
+		if len(outcomes[j].Content) <= len(stub) {
+			continue
+		}
+		before := EstimateTokens(outcomes[j].Content)
+		outcomes[j].Content = stub
+		total -= before - EstimateTokens(stub)
+		*trims = append(*trims, Trim{What: "tool_result",
+			Detail: fmt.Sprintf("tool result %s replaced with a stub to fit budget", outcomes[j].ID),
+			Tokens: before - EstimateTokens(stub)})
+	}
+	m.ToolOutcomes = outcomes
+	return total
+}
+
+// shrinkToolUses replaces oversized tool-CALL inputs with a placeholder, keeping
+// the ID and Name so the tool_use/tool_result pairing the provider requires is
+// never broken.
+func shrinkToolUses(m *provider.Message, total int, trims *[]Trim) int {
+	if len(m.ToolUses) == 0 {
+		return total
+	}
+	uses := make([]provider.ToolUse, len(m.ToolUses))
+	copy(uses, m.ToolUses)
+	for j := range uses {
+		before := EstimateTokens(fmt.Sprint(uses[j].Input))
+		if before <= EstimateTokens(fmt.Sprint(trimmedInput)) {
+			continue
+		}
+		uses[j].Input = trimmedInput
+		total -= before - EstimateTokens(fmt.Sprint(trimmedInput))
+		*trims = append(*trims, Trim{What: "tool_use",
+			Detail: fmt.Sprintf("tool call %s input replaced with a placeholder to fit budget", uses[j].ID),
+			Tokens: before - EstimateTokens(fmt.Sprint(trimmedInput))})
+	}
+	m.ToolUses = uses
+	return total
+}
+
+// shrinkText stubs an oversized message text.
+func shrinkText(m *provider.Message, total int, trims *[]Trim) int {
+	if len(m.Text) <= len(stub) {
+		return total
+	}
+	before := EstimateTokens(m.Text)
+	m.Text = stub
+	total -= before - EstimateTokens(stub)
+	*trims = append(*trims, Trim{What: "text",
+		Detail: "message text replaced with a stub to fit budget", Tokens: before - EstimateTokens(stub)})
+	return total
+}
+
+// trimmedInput is the placeholder that replaces a large tool-call input.
+var trimmedInput = map[string]any{"_trimmed": "context budget"}
 
 // truncateRunes cuts s to at most n bytes without splitting a UTF-8 rune.
 func truncateRunes(s string, n int) string {
