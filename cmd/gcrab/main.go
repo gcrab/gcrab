@@ -30,7 +30,9 @@ import (
 	"github.com/gcrab/gcrab/internal/tools"
 )
 
-var version = "0.1.2"
+// version is the compiled-in fallback; release builds override it via
+// -X main.version=$(git describe) from the Makefile.
+var version = "0.1.3"
 
 func main() {
 	if len(os.Args) < 2 {

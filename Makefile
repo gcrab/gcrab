@@ -1,5 +1,9 @@
 BIN=gcrab
-LDFLAGS=-s -w
+# Version comes from the git tag when available, so the binary can't drift from
+# the release tag (a hand-edited constant once shipped as 0.1.0 under the v0.1.1
+# and v0.1.2 tags). Falls back to the compiled-in default outside a git checkout.
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null)
+LDFLAGS=-s -w $(if $(VERSION),-X main.version=$(VERSION))
 
 .PHONY: build test vet release clean
 

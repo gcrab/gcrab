@@ -113,12 +113,16 @@ func Run() (string, bool) {
 		add("data dir", true, false, cfg.DataDir)
 	}
 
-	// Memory pressure vs context budget
+	// Memory pressure vs context budget. Mirror ctxbudget.Compile exactly:
+	// memory is injected only if system-prompt tokens + memory tokens fit within
+	// a quarter of the budget. Ignoring the system prompt (as this once did)
+	// reports memory green while Compile silently drops it.
 	mem := memory.New(cfg.DataDir, cfg.Agent.MemoryMaxBytes)
 	m := mem.Read()
 	mt := ctxbudget.EstimateTokens(m)
-	if mt > cfg.Agent.ContextBudgetTokens/4 {
-		add("memory size", false, true, fmt.Sprintf("MEMORY.md ≈%d tokens exceeds its quarter-share of the %d-token budget and will be EXCLUDED from context — prune %s", mt, cfg.Agent.ContextBudgetTokens, mem.Path()))
+	sysT := ctxbudget.EstimateTokens(cfg.Agent.SystemPrompt)
+	if sysT+mt > cfg.Agent.ContextBudgetTokens/4 {
+		add("memory size", false, true, fmt.Sprintf("MEMORY.md ≈%d tokens + system prompt ≈%d exceeds the %d-token quarter-budget and memory will be EXCLUDED from context — prune %s or shorten the system prompt", mt, sysT, cfg.Agent.ContextBudgetTokens/4, mem.Path()))
 	} else {
 		add("memory size", true, false, fmt.Sprintf("≈%d tokens (budget %d)", mt, cfg.Agent.ContextBudgetTokens))
 	}

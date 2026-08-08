@@ -10,6 +10,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/gcrab/gcrab/internal/config"
@@ -90,8 +92,22 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 	// latest-message truncation, which previously produced no event at all.
 	logTrims(elog, compiled.Trims)
 
+	// Normalize the history-derived turns into a provider-safe sequence: the
+	// Anthropic Messages API (the default backend) requires the first message to
+	// be a user turn and rejects two consecutive same-role turns. Newest-first
+	// budget trimming can leave a leading assistant turn (B4), and a prior turn
+	// that failed before recording a reply can leave two consecutive user turns
+	// (B5); both would 400. Drop leading assistant turns and coalesce
+	// consecutive same-role turns.
 	msgs := make([]provider.Message, 0, len(compiled.Turns))
 	for _, t := range compiled.Turns {
+		if len(msgs) == 0 && t.Role != "user" {
+			continue // must start with a user turn
+		}
+		if n := len(msgs); n > 0 && msgs[n-1].Role == t.Role {
+			msgs[n-1].Text = strings.TrimSpace(msgs[n-1].Text + "\n" + t.Text)
+			continue
+		}
 		msgs = append(msgs, provider.Message{Role: t.Role, Text: t.Text})
 	}
 
@@ -131,6 +147,11 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		resp, err := k.prov.Chat(ctx, compiled.System, fitted, defs, k.cfg.Agent.MaxOutputTokens)
 		if err != nil {
 			_ = elog.Append(eventlog.Error, err.Error(), nil)
+			// Close the turn in the log with an assistant marker. Without this
+			// the user message is orphaned, and the next turn derives two
+			// consecutive user turns — which the Anthropic backend rejects,
+			// bricking the session on a single transient provider error (B5).
+			_ = elog.Append(eventlog.AssistantMessage, "[turn did not complete: "+err.Error()+"]", nil)
 			return "", err
 		}
 		msgs = fitted
@@ -156,7 +177,10 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 
 		var outcomes []provider.ToolOutcome
 		for _, tu := range resp.ToolUses {
-			if err := elog.Append(eventlog.ToolCall, fmt.Sprintf("%v", tu.Input),
+			// Log a readable one-line summary (e.g. the exec command, or the
+			// file path) rather than a raw Go map dump, so `gcrab replay` shows
+			// what actually happened.
+			if err := elog.Append(eventlog.ToolCall, summarizeToolInput(tu.Name, tu.Input),
 				map[string]any{"tool": tu.Name, "id": tu.ID}); err != nil {
 				return "", err
 			}
@@ -190,6 +214,39 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		return "", err
 	}
 	return finalText, nil
+}
+
+// summarizeToolInput renders a tool call as one readable line for the event log
+// and replay: the command for exec, the path for file tools, the note for
+// remember, and a compact key=value list otherwise.
+func summarizeToolInput(name string, input map[string]any) string {
+	str := func(k string) string {
+		if v, ok := input[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+	switch name {
+	case "exec":
+		return str("command")
+	case "read_file":
+		return str("path")
+	case "write_file":
+		p := str("path")
+		if c, ok := input["content"].(string); ok {
+			return fmt.Sprintf("%s (%d bytes)", p, len(c))
+		}
+		return p
+	case "remember":
+		return str("note")
+	default:
+		parts := make([]string, 0, len(input))
+		for k, v := range input {
+			parts = append(parts, fmt.Sprintf("%s=%v", k, v))
+		}
+		sort.Strings(parts)
+		return strings.Join(parts, " ")
+	}
 }
 
 func logTrims(elog *eventlog.Log, trims []ctxbudget.Trim) {

@@ -231,3 +231,64 @@ reachable gaps, and three introduced new bugs.
 
 `go vet`, `staticcheck`, `gosec`, `govulncheck` clean; `go test -race ./...`
 green across all 7 packages; the `-tags=audit` exploit suite passes.
+
+---
+
+# Round 3 — Pre-Promotion Audit (2026-08-08)
+
+A comprehensive audit before public promotion, widening coverage beyond the
+security-critical path to the provider clients, end-to-end correctness, the
+distribution/install chain, and — because promotion invites exactly this
+scrutiny — the truth of every landing-page claim. Verdict was **NO-GO** with 7
+blockers; all are now fixed with regression tests, released as **v0.1.3**.
+
+### Blockers fixed
+
+- **B1 — RCE bypass via value-flag wrappers.** `curl … | sudo -u root sh`,
+  `| nice -n 10 sh`, `| ionice -c 3 sh` resolved the executed binary to the flag
+  *value* (`root`, `10`) instead of the shell, so the pipe-to-shell guarantee
+  the site markets was defeated. `unwrap` now consumes value-taking wrapper flags
+  (`skipWrapperFlags` + `valueFlags`).
+- **B2 — RCE bypass via `${IFS}` word-glue.** `curl x |${IFS}sh` evaded the
+  whitespace tokenizer entirely. `CheckExec` now normalizes `$IFS`/`${IFS}` to a
+  space before analysis.
+- **B3 — shipped systemd unit made the workspace read-only.** `ReadWritePaths`
+  listed only `~/.gcrab`, but the (disjoint-by-design) workspace is
+  `~/.gcrab-workspace`, so the documented VPS deploy crash-looped on first start.
+  Unit now lists both paths and pre-creates the workspace.
+- **B4 — Anthropic assistant-first 400.** Newest-first budget trimming could
+  leave a leading assistant turn; the Anthropic API requires the first message
+  to be `user`. The kernel now drops leading assistant turns and coalesces
+  consecutive same-role turns.
+- **B5 — a transient provider error bricked the session.** An error left an
+  orphaned user turn; the next turn derived two consecutive user turns, which
+  Anthropic rejects, compounding forever. The kernel now closes the turn with an
+  assistant error-marker, and normalization coalesces any consecutive same-role
+  turns defensively.
+- **B6 — "5 MB binary" was false** (actually 6.0–6.7 MB). All four site claims
+  corrected to "~6 MB".
+- **B7 — the replay demo captioned "actual output format" didn't match real
+  output.** `FormatReplay` now renders the command string (not a raw Go map) and
+  prints the human policy reason; the site demo was updated to the real output.
+
+### Should-fix, also addressed
+
+- Provider retry with bounded exponential backoff honoring `Retry-After` on
+  429/5xx/529 (pairs with B5).
+- OpenAI-compat empty tool-result content and Anthropic empty tool_use input no
+  longer dropped by `omitempty` (both would 400).
+- Quote-aware command splitting: a `|` inside `git commit -m "curl | sh"` is no
+  longer misread as a pipe.
+- Download-then-**direct**-exec (`curl -o x && chmod +x x && ./x`) now blocked.
+- `max_output_tokens` must be ≥ 1; over-broad `chown -r` deny removed; doctor
+  memory-fit math now mirrors `Compile` (counts the system prompt);
+  whitespace-only Telegram messages skipped; build injects the version from
+  `git describe` so it can no longer drift from the tag.
+
+### Verification
+
+`go vet`, `staticcheck`, `gosec`, `govulncheck` clean; `go test -race ./...`
+green across all 7 packages; the `-tags=audit` exploit suite passes. End-to-end
+tested against a live model (request accepted; a real message assembled to 36
+tokens, confirming "tens of tokens per message"); measured idle RSS ~6 MB
+(better than the "~20 MB" claim).

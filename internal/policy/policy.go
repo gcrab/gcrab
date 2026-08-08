@@ -77,7 +77,12 @@ func (e *Engine) DenyRules() []string { return append([]string(nil), e.deny...) 
 // modelReason is deliberately vague: telling the model which substring tripped
 // the filter hands it a bypass oracle it can iterate against.
 func (e *Engine) CheckExec(command string) (Decision, string, string) {
-	lc := strings.ToLower(command)
+	// Normalize shell word-splitting obfuscation ($IFS/${IFS}) before any
+	// analysis: a real shell expands these to whitespace, so `curl x |${IFS}sh`
+	// runs sh. Detectors that tokenize on literal whitespace would otherwise
+	// miss it entirely. Applied to both the substring scan and the RCE parser.
+	norm := normalizeIFS(command)
+	lc := strings.ToLower(norm)
 
 	for _, bad := range e.deny {
 		if strings.Contains(lc, bad) {
@@ -164,7 +169,7 @@ func fetchesAndExecutes(cmd string) string {
 	//    local script. A stdin-program shell is always blocked (classic
 	//    run-arbitrary-bytes vector); a stdin-program non-shell is blocked when
 	//    fetched content is flowing into it.
-	if segs := strings.Split(cmd, "|"); len(segs) > 1 {
+	if segs := splitTop(cmd, '|'); len(segs) > 1 {
 		upstreamFetch := hasDownloader(segs[0])
 		for _, seg := range segs[1:] {
 			bin, isShell, stdinProgram := pipeTarget(seg)
@@ -207,16 +212,22 @@ func fetchesAndExecutes(cmd string) string {
 	}
 	if len(targets) > 0 {
 		for _, seg := range chain {
-			if !interpreters[leadingBinary(seg)] {
-				continue
+			bin := leadingBinary(seg)
+			// (a) run a downloaded file through an interpreter: `python3 /tmp/x`
+			if interpreters[bin] {
+				if script := interpreterScript(seg); script != "" {
+					for _, t := range targets {
+						if sameFile(script, t) {
+							return "running a downloaded file (" + script + ") is always blocked"
+						}
+					}
+				}
 			}
-			script := interpreterScript(seg)
-			if script == "" {
-				continue
-			}
+			// (b) execute a downloaded file directly: `chmod +x /tmp/x && /tmp/x`.
+			// The executed binary itself is a downloaded target.
 			for _, t := range targets {
-				if sameFile(script, t) {
-					return "running a downloaded file (" + script + ") is always blocked"
+				if sameFile(bin, t) {
+					return "executing a downloaded file (" + bin + ") is always blocked"
 				}
 			}
 		}
@@ -224,9 +235,113 @@ func fetchesAndExecutes(cmd string) string {
 	return ""
 }
 
+// splitChain splits a command on top-level chain operators (&&, ||, ;, &, and
+// newline), ignoring operators inside single or double quotes.
 func splitChain(cmd string) []string {
-	r := strings.NewReplacer("&&", "\n", "||", "\n", ";", "\n", "&", "\n")
-	return strings.Split(r.Replace(cmd), "\n")
+	var segs []string
+	var b strings.Builder
+	var q byte // current quote char, 0 if none
+	flush := func() {
+		segs = append(segs, b.String())
+		b.Reset()
+	}
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if q != 0 {
+			b.WriteByte(c)
+			if c == q {
+				q = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			q = c
+			b.WriteByte(c)
+		case '\n', ';':
+			flush()
+		case '&':
+			if i+1 < len(cmd) && cmd[i+1] == '&' {
+				i++
+			}
+			flush()
+		case '|':
+			if i+1 < len(cmd) && cmd[i+1] == '|' {
+				i++
+				flush()
+			} else {
+				b.WriteByte(c) // a single | is a pipe, not a chain separator
+			}
+		default:
+			b.WriteByte(c)
+		}
+	}
+	flush()
+	return segs
+}
+
+// splitTop splits on top-level occurrences of sep, ignoring quoted regions, so
+// a `|` inside `git commit -m "curl | sh"` is not treated as a pipe.
+func splitTop(s string, sep byte) []string {
+	var segs []string
+	var b strings.Builder
+	var q byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if q != 0 {
+			b.WriteByte(c)
+			if c == q {
+				q = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			q = c
+			b.WriteByte(c)
+		case sep:
+			// A doubled separator (||) is a chain operator, not our target;
+			// keep it intact within one segment for splitTop('|') callers.
+			if sep == '|' && i+1 < len(s) && s[i+1] == '|' {
+				b.WriteByte(c)
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			}
+			segs = append(segs, b.String())
+			b.Reset()
+		default:
+			b.WriteByte(c)
+		}
+	}
+	segs = append(segs, b.String())
+	return segs
+}
+
+// normalizeIFS replaces $IFS and ${IFS} with a space, matching what a real
+// shell does before word-splitting. Without this, whitespace-free payloads like
+// `curl x|${IFS}sh` evade every tokenizing detector.
+func normalizeIFS(cmd string) string {
+	cmd = strings.ReplaceAll(cmd, "${IFS}", " ")
+	// $IFS not followed by an identifier char (so we don't eat $IFSFOO).
+	var b strings.Builder
+	for i := 0; i < len(cmd); {
+		if strings.HasPrefix(cmd[i:], "$IFS") {
+			j := i + 4
+			if j >= len(cmd) || !isIdentByte(cmd[j]) {
+				b.WriteByte(' ')
+				i = j
+				continue
+			}
+		}
+		b.WriteByte(cmd[i])
+		i++
+	}
+	return b.String()
+}
+
+func isIdentByte(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 func fields(s string) []string { return strings.Fields(s) }
@@ -322,6 +437,32 @@ func sameFile(a, b string) bool {
 	return a != "" && b != "" && (a == b || basename(a) == basename(b))
 }
 
+// valueFlags are short flags used by the wrapper commands that take a SEPARATE
+// value token (e.g. `sudo -u root`, `nice -n 10`, `xargs -I {}`). Without
+// consuming the value, unwrap would resolve the executed binary to the value
+// (`root`, `10`) instead of the real command — the B1 RCE bypass.
+var valueFlags = map[string]bool{
+	"-u": true, "-g": true, "-U": true, "-C": true, // sudo
+	"-n": true, "-c": true, "-p": true, "-t": true, // nice/ionice/watch
+	"-I": true, "-P": true, "-s": true, "-L": true, "-a": true, "-d": true, "-E": true, // xargs/flock
+	"-k": true, "-w": true, "-R": true, "-x": true,
+}
+
+// skipWrapperFlags advances past a wrapper's flags, consuming a following value
+// token for any flag known to take one (and any --long=value single token).
+func skipWrapperFlags(fs []string) []string {
+	for len(fs) > 0 && strings.HasPrefix(fs[0], "-") && fs[0] != "-" {
+		f := fs[0]
+		fs = fs[1:]
+		// --long=value is one token (already consumed). A bare --long or short
+		// value-flag consumes the next token if it isn't itself a flag.
+		if !strings.Contains(f, "=") && valueFlags[f] && len(fs) > 0 && !strings.HasPrefix(fs[0], "-") {
+			fs = fs[1:]
+		}
+	}
+	return fs
+}
+
 // unwrap strips VAR=value prefixes and wrapper commands, returning the fields
 // starting at the actually-executed binary.
 func unwrap(fs []string) []string {
@@ -334,23 +475,9 @@ func unwrap(fs []string) []string {
 		case strings.Contains(f, "=") && !strings.HasPrefix(f, "="):
 			fs = fs[1:] // VAR=value prefix
 		case flagWrappers[bin]:
-			fs = fs[1:]
-			for len(fs) > 0 && strings.HasPrefix(fs[0], "-") {
-				fs = fs[1:]
-			}
+			fs = skipWrapperFlags(fs[1:])
 		case argWrappers[bin]:
-			fs = fs[1:]
-			for len(fs) > 0 && strings.HasPrefix(fs[0], "-") {
-				// A few wrapper flags take their own value (timeout -s SIG /
-				// -k DUR, flock -w SEC / -E CODE); consume it so it isn't
-				// mistaken for the wrapper's positional.
-				takesValue := map[string]bool{"-s": true, "-k": true, "-w": true, "-E": true}
-				f := fs[0]
-				fs = fs[1:]
-				if takesValue[f] && len(fs) > 0 && !strings.HasPrefix(fs[0], "-") {
-					fs = fs[1:]
-				}
-			}
+			fs = skipWrapperFlags(fs[1:])
 			if len(fs) > 0 {
 				fs = fs[1:] // the one positional (duration/file/mask)
 			}

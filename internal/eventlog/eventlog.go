@@ -487,7 +487,18 @@ func FormatReplay(events []Event) string {
 		case ApprovalOutcome:
 			fmt.Fprintf(&b, "[%s]   !! approval %v (%v)\n", ts, ev.Meta["outcome"], ev.Meta["reason"])
 		case PolicyDecision:
-			fmt.Fprintf(&b, "[%s]   !! policy: %v — %s\n", ts, ev.Meta["decision"], ev.Text)
+			// Print the human reason (Meta["reason"]), not the tool name, so the
+			// operator sees *why* — e.g. "pipe-to-shell ... is always blocked".
+			decision := replayDecision(ev.Meta["decision"])
+			reason := ""
+			if r, ok := ev.Meta["reason"].(string); ok {
+				reason = r
+			}
+			if reason != "" {
+				fmt.Fprintf(&b, "[%s]   !! policy: %s — %s\n", ts, decision, reason)
+			} else {
+				fmt.Fprintf(&b, "[%s]   !! policy: %s\n", ts, decision)
+			}
 		case ContextTrim:
 			fmt.Fprintf(&b, "[%s]   ✂  trim: %s\n", ts, ev.Text)
 		case ContextAssembled:
@@ -497,6 +508,31 @@ func FormatReplay(events []Event) string {
 		}
 	}
 	return b.String()
+}
+
+// replayDecision maps the stored decision code to a short human label.
+func replayDecision(v any) string {
+	s, _ := v.(string)
+	switch s {
+	case "approved_by_operator":
+		return "APPROVED"
+	case "denied_by_operator":
+		return "DENIED (operator)"
+	case "denied_no_approver":
+		return "DENIED (no approver)"
+	case "rejected_bad_arguments":
+		return "REJECTED (bad arguments)"
+	case "deny":
+		return "DENIED"
+	case "allow":
+		return "allow"
+	case "ask":
+		return "ask"
+	case "":
+		return "decision"
+	default:
+		return s
+	}
 }
 
 func truncate(s string, n int) string {

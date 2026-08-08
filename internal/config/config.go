@@ -103,8 +103,10 @@ var DefaultDenySubstrings = []string{
 	// raw device writes
 	"dd if=/dev/zero", "dd if=/dev/urandom", "dd if=/dev/random",
 	"of=/dev/sd", "of=/dev/nvme", "of=/dev/vd", "of=/dev/hd", "> /dev/sd",
-	// fork bomb / permission nukes / host control
-	":(){", "chmod -r 777 /", "chown -r", "shutdown", "reboot", "init 0", "init 6",
+	// fork bomb / permission nukes / host control. (Recursive chmod 777 on / is
+	// catastrophic and specific; a bare recursive chown is common and legit, so
+	// it is deliberately NOT blocked here — exec_mode governs it.)
+	":(){", "chmod -r 777 /", "shutdown", "reboot", "init 0", "init 6",
 	// credential theft targets
 	"/.ssh/id_", "authorized_keys",
 }
@@ -239,7 +241,11 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("agent.max_tool_turns must be 1..50")
 	}
 	// A single response larger than the whole context budget blows the ceiling
-	// in one round, before any compaction can help. Require headroom.
+	// in one round, before any compaction can help. Require positive headroom
+	// (0 is not "unlimited" — it makes every provider call fail).
+	if c.Agent.MaxOutputTokens < 1 {
+		return fmt.Errorf("agent.max_output_tokens must be >= 1")
+	}
 	if c.Agent.MaxOutputTokens >= c.Agent.ContextBudgetTokens {
 		return fmt.Errorf("agent.max_output_tokens (%d) must be less than agent.context_budget_tokens (%d)",
 			c.Agent.MaxOutputTokens, c.Agent.ContextBudgetTokens)

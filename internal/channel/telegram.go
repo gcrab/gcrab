@@ -372,6 +372,9 @@ func (t *Telegram) Run(ctx context.Context) error {
 				continue
 			}
 			text := strings.TrimSpace(u.Message.Text)
+			if text == "" {
+				continue // whitespace-only message: nothing to do
+			}
 
 			// Approval replies short-circuit before reaching the kernel.
 			if t.answerApproval(chatID, text) {

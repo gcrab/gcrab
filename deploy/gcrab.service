@@ -16,14 +16,21 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Ensure the (model-writable) workspace exists before the agent starts; home is
+# otherwise read-only under the hardening below.
+ExecStartPre=/bin/mkdir -p %h/.gcrab-workspace
 ExecStart=%h/.local/bin/gcrab run
 Restart=on-failure
 RestartSec=5
-# Hardening — gcrab only needs its data dir and outbound HTTPS.
+# Hardening — gcrab needs its data dir, its workspace, and outbound HTTPS.
+# Both writable paths must be listed: the data dir holds config + the event log,
+# and the workspace is where file tools and exec operate. They are deliberately
+# separate directories (the workspace is model-writable; the data dir holds
+# credentials), so both appear here.
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.gcrab
+ReadWritePaths=%h/.gcrab %h/.gcrab-workspace
 PrivateTmp=true
 MemoryMax=256M
 

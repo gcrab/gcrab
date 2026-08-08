@@ -1,7 +1,98 @@
 // Package provider abstracts LLM backends behind one small interface.
 package provider
 
-import "context"
+import (
+	"context"
+	"io"
+	"math/rand"
+	"net/http"
+	"strconv"
+	"time"
+)
+
+// transientStatus reports whether an HTTP status is worth retrying.
+func transientStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, // 429
+		http.StatusInternalServerError, // 500
+		http.StatusBadGateway,          // 502
+		http.StatusServiceUnavailable,  // 503
+		http.StatusGatewayTimeout,      // 504
+		529:                            // overloaded (Anthropic)
+		return true
+	}
+	return false
+}
+
+// doWithRetry sends the request with bounded exponential backoff on transient
+// upstream errors, honoring Retry-After. newReq must return a fresh *http.Request
+// each call (a request body cannot be reused). It returns the final response and
+// its already-read, size-limited body.
+func doWithRetry(ctx context.Context, client *http.Client, newReq func() (*http.Request, error), maxLimit int64) (int, []byte, error) {
+	const attempts = 4
+	backoff := 500 * time.Millisecond
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		req, err := newReq()
+		if err != nil {
+			return 0, nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err // network error: retry
+		} else {
+			body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxLimit))
+			_ = resp.Body.Close()
+			if rerr != nil {
+				lastErr = rerr
+			} else if transientStatus(resp.StatusCode) && attempt < attempts-1 {
+				lastErr = nil
+				wait := retryAfter(resp.Header.Get("Retry-After"), backoff)
+				if !sleepCtx(ctx, wait) {
+					return 0, nil, ctx.Err()
+				}
+				backoff *= 2
+				continue
+			} else {
+				return resp.StatusCode, body, nil
+			}
+		}
+		if attempt < attempts-1 {
+			if !sleepCtx(ctx, backoff) {
+				return 0, nil, ctx.Err()
+			}
+			backoff *= 2
+		}
+	}
+	return 0, nil, lastErr
+}
+
+func retryAfter(h string, fallback time.Duration) time.Duration {
+	if h != "" {
+		if secs, err := strconv.Atoi(h); err == nil && secs >= 0 {
+			d := time.Duration(secs) * time.Second
+			if d > 60*time.Second {
+				d = 60 * time.Second // cap
+			}
+			return d
+		}
+	}
+	// jitter the fallback so retries don't synchronize. math/rand is correct
+	// here: this is backoff timing, not a security decision.
+	// #nosec G404
+	return fallback + time.Duration(rand.Int63n(int64(fallback/2+1)))
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
 
 // ToolDef describes a tool exposed to the model.
 type ToolDef struct {
