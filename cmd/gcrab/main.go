@@ -30,7 +30,7 @@ import (
 	"github.com/gcrab/gcrab/internal/tools"
 )
 
-var version = "0.1.0"
+var version = "0.1.2"
 
 func main() {
 	if len(os.Args) < 2 {
