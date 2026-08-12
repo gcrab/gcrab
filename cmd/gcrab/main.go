@@ -64,8 +64,17 @@ func main() {
 	}
 }
 
+// banner is the little bracket-claw crab shown on the help screen. Kept small
+// and off the hot paths (never printed by chat/run) — boring is the feature.
+const banner = `   [¬     ¬]
+    \(o o)/
+    /|___|\
+   ^ ^   ^ ^`
+
 func usage() {
-	fmt.Fprintln(os.Stderr, `gcrab — a small, safe, replayable self-hosted agent
+	fmt.Fprintln(os.Stderr, banner)
+	fmt.Fprintln(os.Stderr, `
+gcrab — a small, safe, replayable self-hosted agent
 
 usage: gcrab <command>
 

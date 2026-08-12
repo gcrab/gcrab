@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="gcrab" width="120" height="120">
+</p>
+
 # gcrab
 
 **A small, safe, replayable self-hosted AI agent.**
