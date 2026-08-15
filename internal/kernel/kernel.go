@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/gcrab/gcrab/internal/budget"
 	"github.com/gcrab/gcrab/internal/config"
 	"github.com/gcrab/gcrab/internal/ctxbudget"
 	"github.com/gcrab/gcrab/internal/eventlog"
@@ -24,10 +25,11 @@ import (
 )
 
 type Kernel struct {
-	cfg   config.Config
-	prov  provider.Provider
-	tools *tools.Registry
-	mem   *memory.Store
+	cfg    config.Config
+	prov   provider.Provider
+	tools  *tools.Registry
+	mem    *memory.Store
+	ledger *budget.Ledger
 
 	// One in-flight turn per session. Concurrent messages in the same chat
 	// otherwise interleave their event-log writes and each re-derives history
@@ -37,8 +39,8 @@ type Kernel struct {
 	locks map[string]*sync.Mutex
 }
 
-func New(cfg config.Config, prov provider.Provider, reg *tools.Registry, mem *memory.Store) *Kernel {
-	return &Kernel{cfg: cfg, prov: prov, tools: reg, mem: mem, locks: map[string]*sync.Mutex{}}
+func New(cfg config.Config, prov provider.Provider, reg *tools.Registry, mem *memory.Store, ledger *budget.Ledger) *Kernel {
+	return &Kernel{cfg: cfg, prov: prov, tools: reg, mem: mem, ledger: ledger, locks: map[string]*sync.Mutex{}}
 }
 
 func (k *Kernel) sessionLock(session string) *sync.Mutex {
@@ -113,6 +115,7 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 
 	defs := k.tools.Defs()
 	var finalText string
+	var msgIn, msgOut int // token usage accumulated across this message's turns
 	for turn := 0; ; turn++ {
 		if turn >= k.cfg.Agent.MaxToolTurns {
 			_ = elog.Append(eventlog.Error, "max tool turns reached", nil)
@@ -138,6 +141,18 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 			break
 		}
 
+		// HARD SPEND CAP, FAIL-CLOSED. Before making the call, ask the ledger
+		// whether this call's estimated usage would push the day's (or session's)
+		// spend past a configured ceiling. If so, stop BEFORE the call — the cap
+		// is a brake, not a gauge. This is the market's #1 unmet ask.
+		if k.ledger != nil {
+			if ok, reason := k.ledger.Allow(session, used, k.cfg.Agent.MaxOutputTokens); !ok {
+				_ = elog.Append(eventlog.Error, "spend cap reached: "+reason, nil)
+				finalText += "\n[stopped: " + reason + " — raise the cap in config or wait for the daily reset]"
+				break
+			}
+		}
+
 		if err := elog.Append(eventlog.ProviderRequest, "", map[string]any{
 			"provider": k.prov.Name(), "messages": len(fitted), "tokens": used, "budget": k.cfg.Agent.ContextBudgetTokens, "turn": turn,
 		}); err != nil {
@@ -161,6 +176,18 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 			"output_tokens": resp.OutputTokens, "tool_uses": len(resp.ToolUses),
 		}); err != nil {
 			return "", err
+		}
+
+		// Record actual spend for this call. Local servers sometimes report no
+		// usage; fall back to the estimate so the meter and cap still work.
+		callIn, callOut := resp.InputTokens, resp.OutputTokens
+		if callIn == 0 && callOut == 0 {
+			callIn, callOut = used, ctxbudget.EstimateTokens(resp.Text)
+		}
+		msgIn += callIn
+		msgOut += callOut
+		if k.ledger != nil {
+			k.ledger.Record(session, callIn, callOut)
 		}
 
 		if resp.Text != "" {
@@ -210,10 +237,18 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		msgs = append(msgs, provider.Message{Role: "user", ToolOutcomes: outcomes})
 	}
 
+	// Log the clean reply as history (no meter — it must not pollute future
+	// context), then append the meter only to what the operator sees.
 	if err := elog.Append(eventlog.AssistantMessage, finalText, nil); err != nil {
 		return "", err
 	}
-	return finalText, nil
+	reply := finalText
+	if k.ledger != nil {
+		if m := k.ledger.Meter(session, msgIn, msgOut); m != "" {
+			reply += "\n" + m
+		}
+	}
+	return reply, nil
 }
 
 // summarizeToolInput renders a tool call as one readable line for the event log

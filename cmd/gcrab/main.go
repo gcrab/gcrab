@@ -8,6 +8,7 @@
 //	gcrab run       start channel daemons (Telegram) — for systemd
 //	gcrab replay    print the linear event history of a session
 //	gcrab sessions  list sessions
+//	gcrab budget    show today's spend and the configured caps
 //	gcrab version   print version
 package main
 
@@ -19,6 +20,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/gcrab/gcrab/internal/budget"
 	"github.com/gcrab/gcrab/internal/channel"
 	"github.com/gcrab/gcrab/internal/config"
 	"github.com/gcrab/gcrab/internal/doctor"
@@ -56,6 +58,8 @@ func main() {
 		cmdReplay()
 	case "sessions":
 		cmdSessions()
+	case "budget":
+		cmdBudget()
 	case "version":
 		fmt.Println("gcrab", version)
 	default:
@@ -84,6 +88,7 @@ usage: gcrab <command>
   run       start channel daemons (Telegram) — use under systemd
   replay    print linear event history: gcrab replay <session>
   sessions  list known sessions
+  budget    show today's spend and the configured caps
   version   print version`)
 }
 
@@ -111,7 +116,32 @@ func buildKernel(cfg config.Config, approver policy.Approver) *kernel.Kernel {
 	mem := memory.New(cfg.DataDir, cfg.Agent.MemoryMaxBytes)
 	pol := policy.New(cfg.Policy)
 	reg := tools.NewRegistry(cfg.Agent, pol, approver, mem)
-	return kernel.New(cfg, prov, reg, mem)
+	led := newLedger(cfg)
+	// A dollar cap can only be enforced if a price is known for the model.
+	if cfg.Limits.DailyUSD > 0 && !led.Priced() {
+		log.Printf("gcrab: limits.daily_usd is set but no price is known for %q — the DOLLAR cap is inert. "+
+			"Set limits.input_usd_per_mtok / output_usd_per_mtok, or use limits.daily_tokens.", modelName(cfg))
+	}
+	return kernel.New(cfg, prov, reg, mem, led)
+}
+
+func modelName(cfg config.Config) string {
+	if cfg.Provider == "openai-compat" {
+		return cfg.OpenAI.Model
+	}
+	return cfg.Anthropic.Model
+}
+
+func newLedger(cfg config.Config) *budget.Ledger {
+	return budget.New(cfg.DataDir, modelName(cfg), budget.Limits{
+		DailyUSD:         cfg.Limits.DailyUSD,
+		DailyTokens:      cfg.Limits.DailyTokens,
+		SessionUSD:       cfg.Limits.SessionUSD,
+		SessionTokens:    cfg.Limits.SessionTokens,
+		ShowMeter:        cfg.Limits.ShowMeter,
+		InputUSDPerMTok:  cfg.Limits.InputUSDPerMTok,
+		OutputUSDPerMTok: cfg.Limits.OutputUSDPerMTok,
+	})
 }
 
 func cmdInit() {
@@ -202,5 +232,38 @@ func cmdSessions() {
 	}
 	for _, s := range sessions {
 		fmt.Println(s)
+	}
+}
+
+func cmdBudget() {
+	cfg := mustLoad()
+	tok, usd, priced, lim := newLedger(cfg).Status()
+
+	cap0 := func(v float64) string {
+		if v <= 0 {
+			return "off"
+		}
+		return fmt.Sprintf("$%.2f", v)
+	}
+	tcap := func(v int) string {
+		if v <= 0 {
+			return "off"
+		}
+		return fmt.Sprintf("%d", v)
+	}
+
+	fmt.Printf("gcrab budget — today (UTC)\n")
+	fmt.Printf("  spent        %d tokens", tok)
+	if priced {
+		fmt.Printf(", $%.4f", usd)
+	} else {
+		fmt.Printf("   (no price known for %q — set limits.input/output_usd_per_mtok for $ tracking)", modelName(cfg))
+	}
+	fmt.Println()
+	fmt.Printf("  daily cap    tokens=%s  dollars=%s\n", tcap(lim.DailyTokens), cap0(lim.DailyUSD))
+	fmt.Printf("  session cap  tokens=%s  dollars=%s\n", tcap(lim.SessionTokens), cap0(lim.SessionUSD))
+	if lim.DailyUSD <= 0 && lim.DailyTokens <= 0 {
+		fmt.Println("\n  no cap set. gcrab won't stop on spend until you set limits.daily_usd")
+		fmt.Println("  (or limits.daily_tokens) in " + config.Path() + ".")
 	}
 }

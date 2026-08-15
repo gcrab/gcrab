@@ -27,7 +27,7 @@ gcrab exists because the big self-hosted agents got heavy: multi-hundred-MB inst
 
 ## Design principles
 
-1. **Hard context budget.** The context compiler enforces a token ceiling before **every** provider call — including every round inside a tool loop, where feature-rich agents let context grow without bound. Trims are logged, never silent. Default 8K — local-model friendly.
+1. **Hard context budget + a spend cap that *halts*.** The context compiler enforces a token ceiling before **every** provider call — including every round inside a tool loop, where feature-rich agents let context grow without bound (trims are logged, never silent; default 8K, local-model friendly). And set `limits.daily_usd` (or `daily_tokens`) and gcrab **stops before the call that would cross it** — a brake, not a gauge. The daily total is persisted, so a restart can't reset the meter. A token/$ meter rides on every reply.
 2. **Replayable event log.** Session history is *derived* from an append-only JSONL log — there is no separate mutable store to poison. Every event carries a monotonic sequence number, so a missing record shows up as a `GAP` at replay instead of passing as continuity. `gcrab replay <session>` shows exactly what happened, including every policy decision.
 3. **Policy outside the tools.** Exec goes through the policy engine every time, in every mode, on every backend. The deny backstop is the union of gcrab's built-in rules and yours: config is **additive and cannot shrink it**, so "cannot be disabled" is true by construction. It covers destructive commands and all three remote-code-execution shapes — `curl … | sh`, download-then-run, and `eval "$(curl …)"` — for shells *and* interpreters (python, perl, node, …).
 4. **Out-of-band approvals.** Approval is a question to the *operator*. On Telegram it is bound to the requesting chat and correlated by a **per-request nonce** you must quote back, so a stale answer, a concurrent request, or a different chat cannot satisfy it. On the terminal, buffered input is discarded before the prompt is drawn, so pasted text cannot pre-answer it. Nothing the model outputs reaches this path.
@@ -102,6 +102,7 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
 | `gcrab run` | Start channel daemons (Telegram) — for systemd |
 | `gcrab replay <session>` | Print linear event history (messages, tool calls, policy decisions, token counts) |
 | `gcrab sessions` | List sessions |
+| `gcrab budget` | Show today's spend and the configured caps |
 
 ## Configuration reference
 
@@ -124,9 +125,19 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
     "exec_timeout_seconds": 60,
     "deny_substrings": ["my-custom-rule"]   // ADDED to the built-ins, never replaces them
   },
+  "limits": {
+    "daily_usd": 5.00,                  // HALT before crossing $5/day (0 = off)
+    "daily_tokens": 0,                  // or cap tokens/day (0 = off)
+    "session_usd": 0,                   // optional per-conversation ceiling
+    "show_meter": true,                 // token/$ meter on every reply
+    "input_usd_per_mtok": 0,            // override price ($/M tokens); 0 = built-in estimate
+    "output_usd_per_mtok": 0            // required to enforce a $ cap on an unknown model
+  },
   "data_dir": "~/.gcrab"
 }
 ```
+
+The spend cap is **fail-closed**: a call whose estimated cost would push the day (or session) over the ceiling is refused *before* it runs, and the turn stops with a clear message. gcrab knows approximate prices for common models (Claude/GPT/GLM/Qwen/…) out of the box; for an unknown model set `input_usd_per_mtok` / `output_usd_per_mtok` to enforce a dollar cap (a token cap always works). `gcrab budget` shows today's spend.
 
 Environment overrides: `GCRAB_CONFIG`, `GCRAB_ANTHROPIC_API_KEY` (or `ANTHROPIC_API_KEY`), `GCRAB_TELEGRAM_BOT_TOKEN`, `GCRAB_PROVIDER`.
 

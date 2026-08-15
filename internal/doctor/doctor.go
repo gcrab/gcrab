@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gcrab/gcrab/internal/budget"
 	"github.com/gcrab/gcrab/internal/config"
 	"github.com/gcrab/gcrab/internal/ctxbudget"
 	"github.com/gcrab/gcrab/internal/eventlog"
@@ -80,6 +81,31 @@ func Run() (string, bool) {
 	pol := policy.New(cfg.Policy)
 	add("policy", true, false, fmt.Sprintf("exec_mode=%s, %d deny rules active (defaults are always included)",
 		pol.ExecMode(), len(pol.DenyRules())))
+
+	// Spend cap: is there a brake, and can a $ cap actually be enforced?
+	model := cfg.Anthropic.Model
+	if cfg.Provider == "openai-compat" {
+		model = cfg.OpenAI.Model
+	}
+	led := budget.New(cfg.DataDir, model, budget.Limits{
+		DailyUSD: cfg.Limits.DailyUSD, DailyTokens: cfg.Limits.DailyTokens,
+		InputUSDPerMTok: cfg.Limits.InputUSDPerMTok, OutputUSDPerMTok: cfg.Limits.OutputUSDPerMTok,
+	})
+	switch {
+	case cfg.Limits.DailyUSD <= 0 && cfg.Limits.DailyTokens <= 0:
+		add("spend cap", true, true, "no daily cap set — gcrab won't halt on spend. Set limits.daily_usd (or daily_tokens) to enable the brake.")
+	case cfg.Limits.DailyUSD > 0 && !led.Priced():
+		add("spend cap", false, false, fmt.Sprintf("limits.daily_usd is set but no price is known for %q — the DOLLAR cap is INERT. Set limits.input/output_usd_per_mtok.", model))
+	default:
+		parts := []string{}
+		if cfg.Limits.DailyUSD > 0 {
+			parts = append(parts, fmt.Sprintf("$%.2f/day", cfg.Limits.DailyUSD))
+		}
+		if cfg.Limits.DailyTokens > 0 {
+			parts = append(parts, fmt.Sprintf("%d tok/day", cfg.Limits.DailyTokens))
+		}
+		add("spend cap", true, false, "active: "+strings.Join(parts, ", ")+" (fail-closed)")
+	}
 
 	// Workspace / data-dir separation: the workspace is model-writable.
 	if ws, err := filepath.Abs(cfg.Agent.WorkspaceDir); err == nil {

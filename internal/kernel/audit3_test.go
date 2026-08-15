@@ -49,7 +49,7 @@ func newKernelWith(t *testing.T, p provider.Provider) (*Kernel, config.Config) {
 	}
 	mem := memory.New(dir, 2048)
 	reg := tools.NewRegistry(cfg.Agent, policy.New(cfg.Policy), nil, mem)
-	return New(cfg, p, reg, mem), cfg
+	return New(cfg, p, reg, mem, nil), cfg
 }
 
 func assertUserFirstAlternating(t *testing.T, msgs []provider.Message) {

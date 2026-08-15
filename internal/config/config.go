@@ -32,8 +32,26 @@ type Config struct {
 	// Policy governs tool execution safety.
 	Policy PolicyConfig `json:"policy"`
 
+	// Limits is the fail-closed spend cap (halts before exceeding a ceiling).
+	Limits LimitsConfig `json:"limits"`
+
 	// DataDir holds sessions, event logs, and memory. Default: ~/.gcrab
 	DataDir string `json:"data_dir"`
+}
+
+// LimitsConfig caps spend. A field of 0 means "no cap on that axis". The caps
+// are enforced BEFORE each provider call: a call that would cross a ceiling is
+// refused, so the agent stops instead of overshooting.
+type LimitsConfig struct {
+	DailyUSD      float64 `json:"daily_usd"`      // hard $/day ceiling (0 = off)
+	DailyTokens   int     `json:"daily_tokens"`   // hard tokens/day ceiling (0 = off)
+	SessionUSD    float64 `json:"session_usd"`    // per-conversation $ ceiling (0 = off)
+	SessionTokens int     `json:"session_tokens"` // per-conversation token ceiling (0 = off)
+	ShowMeter     bool    `json:"show_meter"`     // show a token/$ meter on each reply
+	// Model prices in USD per MILLION tokens. 0 = use gcrab's built-in estimate
+	// for known models. Required to enforce a *dollar* cap on an unknown model.
+	InputUSDPerMTok  float64 `json:"input_usd_per_mtok"`
+	OutputUSDPerMTok float64 `json:"output_usd_per_mtok"`
 }
 
 type AnthropicConfig struct {
@@ -145,6 +163,10 @@ func Default() Config {
 			ExecTimeoutSeconds: 60,
 			DenySubstrings:     DefaultDenySubstrings,
 		},
+		// Caps off by default (opt-in so we never surprise a long task), but the
+		// meter is ON — you can always see spend climbing, which the incumbents
+		// hide. Set daily_usd to turn the brake on.
+		Limits: LimitsConfig{ShowMeter: true},
 		DataDir: filepath.Join(home, ".gcrab"),
 	}
 }
@@ -273,6 +295,10 @@ func (c *Config) Validate() error {
 	if ws == dd || isWithin(ws, dd) || isWithin(dd, ws) {
 		return fmt.Errorf("agent.workspace_dir (%s) and data_dir (%s) must be disjoint: "+
 			"the workspace is model-writable and the data dir holds credentials and the event log", ws, dd)
+	}
+	if c.Limits.DailyUSD < 0 || c.Limits.DailyTokens < 0 || c.Limits.SessionUSD < 0 ||
+		c.Limits.SessionTokens < 0 || c.Limits.InputUSDPerMTok < 0 || c.Limits.OutputUSDPerMTok < 0 {
+		return fmt.Errorf("limits.* must be >= 0")
 	}
 	return nil
 }

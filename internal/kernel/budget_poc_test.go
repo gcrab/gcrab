@@ -86,7 +86,7 @@ func TestPoC_ContextBudgetOnlyEnforcedOnFirstCall(t *testing.T) {
 	pol := policy.New(cfg.Policy)
 	mem := memory.New(dir, cfg.Agent.MemoryMaxBytes)
 	reg := tools.NewRegistry(cfg.Agent, pol, yesApprover{}, mem)
-	k := New(cfg, mp, reg, mem)
+	k := New(cfg, mp, reg, mem, nil)
 
 	if _, err := k.Handle(context.Background(), "poc", "hello"); err != nil {
 		t.Fatalf("Handle: %v", err)
@@ -123,7 +123,7 @@ func TestPoC_EventLogReReadEveryMessage(t *testing.T) {
 	}
 	mem := memory.New(dir, 4096)
 	reg := tools.NewRegistry(cfg.Agent, policy.New(cfg.Policy), yesApprover{}, mem)
-	k := New(cfg, &measuringProvider{maxRounds: 0}, reg, mem)
+	k := New(cfg, &measuringProvider{maxRounds: 0}, reg, mem, nil)
 
 	big := strings.Repeat("x", 4000)
 	for i := 0; i < 25; i++ {

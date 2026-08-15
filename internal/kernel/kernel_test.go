@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/gcrab/gcrab/internal/budget"
 	"github.com/gcrab/gcrab/internal/config"
 	"github.com/gcrab/gcrab/internal/ctxbudget"
 	"github.com/gcrab/gcrab/internal/eventlog"
@@ -78,7 +79,7 @@ func newTestKernel(t *testing.T, p provider.Provider, maxTurns int) (*Kernel, co
 	}
 	mem := memory.New(data, cfg.Agent.MemoryMaxBytes)
 	reg := tools.NewRegistry(cfg.Agent, policy.New(cfg.Policy), okApprover{}, mem)
-	return New(cfg, p, reg, mem), cfg
+	return New(cfg, p, reg, mem, nil), cfg
 }
 
 // The headline claim: the budget is enforced before EVERY provider call, not
@@ -99,6 +100,48 @@ func TestBudgetEnforcedOnEveryProviderCall(t *testing.T) {
 				i, sz, cfg.Agent.ContextBudgetTokens, p.sizes)
 		}
 	}
+}
+
+// The spend cap must HALT the tool loop before overshooting — the agent stops
+// making provider calls once the cap is reached (fail-closed), and the reply
+// says so.
+func TestSpendCapHaltsTheLoop(t *testing.T) {
+	p := &scriptedProvider{maxRounds: 100} // would loop until MaxToolTurns
+	base := t.TempDir()
+	data := filepath.Join(base, "data")
+	ws := filepath.Join(base, "ws")
+	_ = os.MkdirAll(ws, 0o700)
+	cfg := config.Config{
+		DataDir: data,
+		Agent: config.AgentConfig{
+			SystemPrompt: "You are gcrab.", ContextBudgetTokens: 8000,
+			MaxOutputTokens: 512, MaxToolTurns: 8,
+			MemoryMaxBytes: 2048, WorkspaceDir: ws,
+		},
+		Policy: config.PolicyConfig{ExecMode: "allow", ExecTimeoutSeconds: 30},
+	}
+	mem := memory.New(data, 2048)
+	reg := tools.NewRegistry(cfg.Agent, policy.New(cfg.Policy), okApprover{}, mem)
+	// Low daily token cap so the loop is cut off well before MaxToolTurns.
+	led := budget.New(data, "some-local-model", budget.Limits{DailyTokens: 9000})
+	k := New(cfg, p, reg, mem, led)
+
+	reply, err := k.Handle(context.Background(), "s", "hello")
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if len(p.sizes) >= cfg.Agent.MaxToolTurns {
+		t.Errorf("cap did not cut the loop short: %d calls (MaxToolTurns=%d)", len(p.sizes), cfg.Agent.MaxToolTurns)
+	}
+	if !strings.Contains(reply, "cap") {
+		t.Errorf("reply should explain the halt; got %q", reply)
+	}
+	// And the daily ledger recorded the spend up to the cap.
+	tok, _, _, _ := led.Status()
+	if tok == 0 {
+		t.Error("ledger recorded no spend")
+	}
+	t.Logf("halted after %d calls, %d tokens recorded", len(p.sizes), tok)
 }
 
 // Trims must be visible in the log, never silent.
