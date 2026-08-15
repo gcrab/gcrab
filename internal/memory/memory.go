@@ -1,11 +1,15 @@
-// Package memory is gcrab's persistent memory: one plaintext MEMORY.md.
+// Package memory is gcrab's persistent memory: plaintext MEMORY files, one per
+// namespace, under <data_dir>/memory/.
 //
 // Rules:
 //   - Plaintext markdown, human-editable, git-friendly, provider-independent.
-//   - Hard byte cap. When full, the OLDEST dated entries are dropped first and
-//     a notice line is written so the trim is visible, never silent.
-//   - No database, no embeddings, no magic. Memory that matters gets curated
-//     by the operator; the agent may append short notes via the remember tool.
+//   - Hard byte cap per namespace. When full, the OLDEST dated entries are
+//     dropped first and a notice line is written so the trim is visible, never
+//     silent. It never errors on overflow and never silently evicts everything.
+//   - Namespaced so two projects/conversations don't cross-contaminate. The
+//     kernel keys the namespace on the session by default (each Telegram chat
+//     gets its own memory), or on an explicit configured namespace to share.
+//   - No database, no embeddings, no magic.
 package memory
 
 import (
@@ -18,39 +22,94 @@ import (
 	"unicode/utf8"
 )
 
+// DefaultNamespace is used when no namespace is supplied.
+const DefaultNamespace = "default"
+
 type Store struct {
 	mu       sync.Mutex
-	path     string
+	dir      string // <data_dir>/memory
 	maxBytes int
 }
 
 func New(dataDir string, maxBytes int) *Store {
 	if maxBytes <= 0 {
-		maxBytes = 16 * 1024
+		maxBytes = 4 * 1024
 	}
-	return &Store{path: filepath.Join(dataDir, "MEMORY.md"), maxBytes: maxBytes}
+	s := &Store{dir: filepath.Join(dataDir, "memory"), maxBytes: maxBytes}
+	// One-time migration: a pre-namespacing single MEMORY.md becomes the
+	// "default" namespace so upgraders don't lose their notes.
+	legacy := filepath.Join(dataDir, "MEMORY.md")
+	if b, err := os.ReadFile(legacy); err == nil {
+		target := s.pathFor(DefaultNamespace)
+		if _, err := os.Stat(target); os.IsNotExist(err) {
+			if os.MkdirAll(s.dir, 0o700) == nil && writeAtomic(target, string(b)) == nil {
+				_ = os.Remove(legacy)
+			}
+		}
+	}
+	return s
 }
 
-// Path returns the on-disk location (shown by doctor; point it at a git repo
-// via symlink if you want versioned memory).
-func (s *Store) Path() string { return s.path }
+// sanitize keeps a namespace filesystem-safe (mirrors the event-log allowlist).
+func sanitize(ns string) string {
+	if ns == "" {
+		return DefaultNamespace
+	}
+	var b strings.Builder
+	for _, r := range ns {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	if b.Len() == 0 {
+		return DefaultNamespace
+	}
+	return b.String()
+}
 
-// Read returns current memory contents ("" if none).
-func (s *Store) Read() string {
+func (s *Store) pathFor(ns string) string {
+	return filepath.Join(s.dir, sanitize(ns)+".md")
+}
+
+// Path returns the on-disk location for a namespace (shown by doctor).
+func (s *Store) Path(ns string) string { return s.pathFor(ns) }
+
+// Read returns a namespace's memory contents ("" if none).
+func (s *Store) Read(ns string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, err := os.ReadFile(s.path)
+	b, err := os.ReadFile(s.pathFor(ns)) // #nosec G304 -- sanitized namespace under the data dir
 	if err != nil {
 		return ""
 	}
 	return string(b)
 }
 
-// Append adds a dated note, enforcing the byte cap by dropping oldest entries.
-func (s *Store) Append(note string) error {
+// Namespaces lists the memory files that exist (for doctor).
+func (s *Store) Namespaces() []string {
+	ents, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range ents {
+		if n, ok := strings.CutSuffix(e.Name(), ".md"); ok {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// Append adds a dated note to a namespace, enforcing the byte cap by dropping
+// oldest entries.
+func (s *Store) Append(ns, note string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+	path := s.pathFor(ns)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 
@@ -67,7 +126,7 @@ func (s *Store) Append(note string) error {
 		flat = truncateRunes(flat, maxNote) + " […]"
 	}
 
-	existing, _ := os.ReadFile(s.path)
+	existing, _ := os.ReadFile(path) // #nosec G304 -- sanitized namespace under the data dir
 	entry := fmt.Sprintf("- %s — %s\n", time.Now().UTC().Format("2006-01-02"), flat)
 	content := string(existing) + entry
 
@@ -99,13 +158,34 @@ func (s *Store) Append(note string) error {
 		}
 		content = strings.Join(lines, "\n") + "\n" + notice + "\n"
 	}
-	return writeAtomic(s.path, content)
+	return writeAtomic(path, content)
+}
+
+// Seed replaces a namespace's contents wholesale. Used by `gcrab migrate` to
+// import an existing MEMORY.md/USER.md verbatim (the per-note Append flattens to
+// one bullet, which would destroy imported structure). Content over the byte cap
+// is truncated with a VISIBLE notice, never silently dropped.
+func (s *Store) Seed(ns, content string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(content) > s.maxBytes {
+		notice := fmt.Sprintf("\n<!-- imported memory truncated to %d bytes -->\n", s.maxBytes)
+		keep := s.maxBytes - len(notice)
+		if keep < 0 {
+			keep = 0
+		}
+		content = truncateRunes(content, keep) + notice
+	}
+	return writeAtomic(s.pathFor(ns), content)
 }
 
 // writeAtomic replaces the file via temp+rename so a crash mid-write cannot
-// leave MEMORY.md truncated or half-written.
+// leave a MEMORY file truncated or half-written.
 func writeAtomic(path, content string) error {
 	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
 	f, err := os.CreateTemp(dir, ".memory-*.tmp")
 	if err != nil {
 		return err

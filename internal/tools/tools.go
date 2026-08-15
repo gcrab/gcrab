@@ -105,18 +105,41 @@ func (r *Registry) Defs() []provider.ToolDef {
 // {"content": {...}} for write_file previously had the object silently become
 // "" and TRUNCATE the target file to zero bytes while reporting success.
 func (r *Registry) Run(ctx context.Context, name string, input map[string]any) Result {
-	return r.RunWith(ctx, name, input, nil)
+	return r.RunWith(ctx, name, input, nil, "")
 }
 
-// RunWith executes a tool call using a turn-scoped approver.
+// RunWith executes a tool call using a turn-scoped approver and memory namespace.
 //
 // Channels that serve multiple conversations (Telegram) must bind approval to
 // the chat that made the request; a registry-wide approver forced them to keep
-// a mutable "current chat", which misrouted prompts under concurrency.
-func (r *Registry) RunWith(ctx context.Context, name string, input map[string]any, ap policy.Approver) Result {
+// a mutable "current chat", which misrouted prompts under concurrency. memNS
+// isolates `remember` per conversation so projects don't cross-contaminate.
+func (r *Registry) RunWith(ctx context.Context, name string, input map[string]any, ap policy.Approver, memNS string) Result {
 	if ap == nil {
 		ap = r.approver
 	}
+	// Local-model shim: absorb common tool-name / argument-key quirks (e.g.
+	// cmd→command) so a small self-hosted model doesn't need manual patching.
+	// Correct calls pass through unchanged. The rewrite is surfaced in Meta so
+	// the event log records that normalization happened.
+	var shimMeta map[string]any
+	if canon, norm, changed := normalizeCall(name, input); changed {
+		shimMeta = map[string]any{"shim": "normalized", "shim_from": name}
+		name, input = canon, norm
+	}
+	res := r.dispatch(ctx, name, input, ap, memNS)
+	if shimMeta != nil {
+		if res.Meta == nil {
+			res.Meta = map[string]any{}
+		}
+		for k, v := range shimMeta {
+			res.Meta[k] = v
+		}
+	}
+	return res
+}
+
+func (r *Registry) dispatch(ctx context.Context, name string, input map[string]any, ap policy.Approver, memNS string) Result {
 	switch name {
 	case "exec":
 		cmd, err := strArg(input, "command")
@@ -145,7 +168,7 @@ func (r *Registry) RunWith(ctx context.Context, name string, input map[string]an
 		if err != nil {
 			return argErr(err)
 		}
-		return r.remember(note)
+		return r.remember(memNS, note)
 	default:
 		return Result{Content: "unknown tool: " + name, IsError: true}
 	}
@@ -395,11 +418,11 @@ func (r *Registry) writeFile(rel, content string) Result {
 	return Result{Content: fmt.Sprintf("wrote %d bytes to %s", len(content), rel)}
 }
 
-func (r *Registry) remember(note string) Result {
+func (r *Registry) remember(ns, note string) Result {
 	if strings.TrimSpace(note) == "" {
 		return Result{Content: "remember: empty note", IsError: true}
 	}
-	if err := r.mem.Append(note); err != nil {
+	if err := r.mem.Append(ns, note); err != nil {
 		return Result{Content: "remember: " + err.Error(), IsError: true}
 	}
 	return Result{Content: "noted."}

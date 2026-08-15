@@ -53,11 +53,11 @@ func TestWriteReadRoundtrip(t *testing.T) {
 func TestMemoryCap(t *testing.T) {
 	mem := memory.New(t.TempDir(), 512)
 	for i := 0; i < 50; i++ {
-		if err := mem.Append(strings.Repeat("note ", 10)); err != nil {
+		if err := mem.Append("default", strings.Repeat("note ", 10)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := len(mem.Read()); got > 700 { // cap + trim notice slack
+	if got := len(mem.Read("default")); got > 700 { // cap + trim notice slack
 		t.Fatalf("memory exceeded cap: %d bytes", got)
 	}
 }

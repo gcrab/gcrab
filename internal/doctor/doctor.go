@@ -40,6 +40,14 @@ func Run() (string, bool) {
 		add("config", true, false, config.Path())
 	}
 
+	// Config schema version + any migration notices (renamed fields, or a config
+	// written by a newer gcrab and being loaded on this one).
+	if len(cfg.Deprecations) > 0 {
+		add("config schema", true, true, fmt.Sprintf("v%d — %s", cfg.SchemaVersion, strings.Join(cfg.Deprecations, "; ")))
+	} else {
+		add("config schema", true, false, fmt.Sprintf("v%d (current: v%d)", cfg.SchemaVersion, config.CurrentSchemaVersion))
+	}
+
 	// Config file permissions (secrets live there)
 	if fi, err := os.Stat(config.Path()); err == nil {
 		if fi.Mode().Perm()&0o077 != 0 {
@@ -144,13 +152,29 @@ func Run() (string, bool) {
 	// a quarter of the budget. Ignoring the system prompt (as this once did)
 	// reports memory green while Compile silently drops it.
 	mem := memory.New(cfg.DataDir, cfg.Agent.MemoryMaxBytes)
-	m := mem.Read()
-	mt := ctxbudget.EstimateTokens(m)
+	// Memory is per-namespace; check the largest one against the budget (that is
+	// the one at risk of being excluded). With no config override, namespaces
+	// are per-session.
+	ns := cfg.Agent.MemoryNamespace
+	nsList := mem.Namespaces()
+	if ns != "" {
+		nsList = []string{ns}
+	}
+	worstNS, worstTok := "", 0
+	for _, n := range nsList {
+		if tk := ctxbudget.EstimateTokens(mem.Read(n)); tk > worstTok {
+			worstNS, worstTok = n, tk
+		}
+	}
 	sysT := ctxbudget.EstimateTokens(cfg.Agent.SystemPrompt)
-	if sysT+mt > cfg.Agent.ContextBudgetTokens/4 {
-		add("memory size", false, true, fmt.Sprintf("MEMORY.md ≈%d tokens + system prompt ≈%d exceeds the %d-token quarter-budget and memory will be EXCLUDED from context — prune %s or shorten the system prompt", mt, sysT, cfg.Agent.ContextBudgetTokens/4, mem.Path()))
+	scope := "per-session"
+	if ns != "" {
+		scope = "namespace " + ns
+	}
+	if sysT+worstTok > cfg.Agent.ContextBudgetTokens/4 {
+		add("memory size", false, true, fmt.Sprintf("memory (%s) ≈%d tokens + system prompt ≈%d exceeds the %d-token quarter-budget and will be EXCLUDED — prune %s or shorten the system prompt", worstNS, worstTok, sysT, cfg.Agent.ContextBudgetTokens/4, mem.Path(worstNS)))
 	} else {
-		add("memory size", true, false, fmt.Sprintf("≈%d tokens (budget %d)", mt, cfg.Agent.ContextBudgetTokens))
+		add("memory size", true, false, fmt.Sprintf("%s, largest ≈%d tokens (budget %d)", scope, worstTok, cfg.Agent.ContextBudgetTokens))
 	}
 
 	// Sessions overview

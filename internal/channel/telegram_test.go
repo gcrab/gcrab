@@ -44,7 +44,7 @@ func (f *fakeAPI) messages() []string {
 
 func newTestTelegram(t *testing.T, f *fakeAPI, cfg config.TelegramConfig) *Telegram {
 	t.Helper()
-	tg := NewTelegram(cfg, nil)
+	tg := NewTelegram(cfg, nil, "")
 	tg.base = f.srv.URL // bypass the real API
 	return tg
 }
@@ -207,7 +207,7 @@ func TestUndeliveredPromptDenies(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	tg := NewTelegram(config.TelegramConfig{AllowedChatIDs: []int64{100}}, nil)
+	tg := NewTelegram(config.TelegramConfig{AllowedChatIDs: []int64{100}}, nil, "")
 	tg.base = srv.URL
 	if tg.ApproveFor(100, "exec", "rm -rf /tmp/x") {
 		t.Error("approval must fail closed when the prompt could not be sent")
@@ -224,7 +224,7 @@ func TestApproveWithoutChatFailsClosed(t *testing.T) {
 
 // Deny-by-default: an empty allowlist must refuse to start.
 func TestEmptyAllowlistRefusesToStart(t *testing.T) {
-	tg := NewTelegram(config.TelegramConfig{Enabled: true}, nil)
+	tg := NewTelegram(config.TelegramConfig{Enabled: true}, nil, "")
 	err := tg.Run(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "allowed_chat_ids") {
 		t.Fatalf("empty allowlist must refuse to start, got %v", err)
@@ -235,7 +235,7 @@ func TestEmptyAllowlistRefusesToStart(t *testing.T) {
 // Nothing that reaches a log line may contain it.
 func TestTokenIsRedactedFromErrors(t *testing.T) {
 	const token = "8123456:AAH-SUPER-SECRET-TOKEN"
-	tg := NewTelegram(config.TelegramConfig{BotToken: token, AllowedChatIDs: []int64{1}}, nil)
+	tg := NewTelegram(config.TelegramConfig{BotToken: token, AllowedChatIDs: []int64{1}}, nil, "")
 	// Point at a closed port to force a transport error containing the URL.
 	tg.base = "http://127.0.0.1:1/bot" + token
 

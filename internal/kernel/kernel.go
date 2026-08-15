@@ -83,8 +83,15 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 	if err != nil {
 		return "", err
 	}
+	// Memory is isolated per namespace so two conversations don't cross-
+	// contaminate. Default namespace is the session (each Telegram chat is
+	// separate); an explicit agent.memory_namespace shares one across sessions.
+	memNS := k.cfg.Agent.MemoryNamespace
+	if memNS == "" {
+		memNS = session
+	}
 	history := eventlog.History(events)
-	compiled := ctxbudget.Compile(k.cfg.Agent.SystemPrompt, k.mem.Read(), history, k.cfg.Agent.ContextBudgetTokens)
+	compiled := ctxbudget.Compile(k.cfg.Agent.SystemPrompt, k.mem.Read(memNS), history, k.cfg.Agent.ContextBudgetTokens)
 	if err := elog.Append(eventlog.ContextAssembled, "", map[string]any{
 		"tokens": compiled.TokensUsed, "budget": compiled.Budget, "dropped_turns": compiled.DroppedTurns,
 	}); err != nil {
@@ -211,7 +218,7 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 				map[string]any{"tool": tu.Name, "id": tu.ID}); err != nil {
 				return "", err
 			}
-			res := k.tools.RunWith(ctx, tu.Name, tu.Input, ap)
+			res := k.tools.RunWith(ctx, tu.Name, tu.Input, ap, memNS)
 			status := "ok"
 			if res.IsError {
 				status = "error"

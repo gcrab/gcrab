@@ -17,6 +17,11 @@ import (
 
 // Config is the root configuration for a gcrab instance.
 type Config struct {
+	// SchemaVersion is the config-format version (see CurrentSchemaVersion and
+	// docs/CONFIG-SCHEMA.md). Absent/0 in a pre-versioning file is adopted as
+	// the v1 baseline on load. Written by Save so the version is explicit.
+	SchemaVersion int `json:"schema_version"`
+
 	// Provider selects the LLM backend: "anthropic" or "openai-compat" (Ollama, llama.cpp, vLLM...).
 	Provider string `json:"provider"`
 
@@ -37,6 +42,11 @@ type Config struct {
 
 	// DataDir holds sessions, event logs, and memory. Default: ~/.gcrab
 	DataDir string `json:"data_dir"`
+
+	// Deprecations holds notices produced by schema migration on load (e.g. a
+	// field that was renamed, or a config newer than this binary). It is never
+	// serialized; callers print it so the operator sees what changed.
+	Deprecations []string `json:"-"`
 }
 
 // LimitsConfig caps spend. A field of 0 means "no cap on that axis". The caps
@@ -79,8 +89,12 @@ type AgentConfig struct {
 	MaxOutputTokens int `json:"max_output_tokens"`
 	// MaxToolTurns caps tool-use iterations per user message (runaway guard).
 	MaxToolTurns int `json:"max_tool_turns"`
-	// MemoryMaxBytes bounds MEMORY.md; the agent is told the limit.
+	// MemoryMaxBytes bounds each memory namespace; the agent is told the limit.
 	MemoryMaxBytes int `json:"memory_max_bytes"`
+	// MemoryNamespace overrides per-session memory isolation. Empty (default):
+	// each conversation gets its own memory. Set a value to SHARE one memory
+	// across all sessions of this instance.
+	MemoryNamespace string `json:"memory_namespace"`
 	// WorkspaceDir is the only directory file tools may touch.
 	WorkspaceDir string `json:"workspace_dir"`
 }
@@ -133,7 +147,8 @@ var DefaultDenySubstrings = []string{
 func Default() Config {
 	home, _ := os.UserHomeDir()
 	return Config{
-		Provider: "anthropic",
+		SchemaVersion: CurrentSchemaVersion,
+		Provider:      "anthropic",
 		Anthropic: AnthropicConfig{
 			Model:   "claude-sonnet-4-6",
 			BaseURL: "https://api.anthropic.com",
@@ -196,9 +211,23 @@ func Load() (Config, error) {
 	// ~/.gcrab/config.json); mode is verified above before reading.
 	b, err := os.ReadFile(p)
 	if err == nil {
-		if err := json.Unmarshal(b, &cfg); err != nil {
+		// Decode to a generic object first so the schema can be migrated forward
+		// (field renames, version stamping) before it lands on the typed struct.
+		// Migrated keys are then unmarshalled onto Default(), preserving the
+		// merge-onto-defaults behavior for any field the file omits.
+		var raw map[string]any
+		if err := json.Unmarshal(b, &raw); err != nil {
 			return cfg, fmt.Errorf("parse %s: %w", p, err)
 		}
+		notices := migrate(raw, schemaMigrations, CurrentSchemaVersion)
+		mb, err := json.Marshal(raw)
+		if err != nil {
+			return cfg, fmt.Errorf("re-encode %s after schema migration: %w", p, err)
+		}
+		if err := json.Unmarshal(mb, &cfg); err != nil {
+			return cfg, fmt.Errorf("parse %s: %w", p, err)
+		}
+		cfg.Deprecations = notices
 	} else if !os.IsNotExist(err) {
 		return cfg, err
 	}

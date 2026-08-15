@@ -48,8 +48,13 @@ type Telegram struct {
 	mu      sync.Mutex
 	pending map[string]*approval // nonce -> waiting request
 
-	sem chan struct{} // bounds concurrent handlers
-	wg  sync.WaitGroup
+	spool   *spool // durable inbound queue (nil until Run sets it up)
+	dataDir string // where the spool lives
+	wg      sync.WaitGroup
+
+	// sendHook, when set, replaces the network send (tests only). Production
+	// leaves it nil so all output goes through the real Bot API path.
+	sendHook func(ctx context.Context, chatID int64, text string) error
 }
 
 type approval struct {
@@ -58,12 +63,13 @@ type approval struct {
 }
 
 const (
-	maxConcurrentHandlers = 4
-	approvalTimeout       = 120 * time.Second
-	maxApprovalDetail     = 1500
+	approvalTimeout   = 120 * time.Second
+	maxApprovalDetail = 1500
 )
 
-func NewTelegram(cfg config.TelegramConfig, k *kernel.Kernel) *Telegram {
+// NewTelegram builds the channel. dataDir is where the durable inbound spool
+// lives; pass "" to disable persistence (tests).
+func NewTelegram(cfg config.TelegramConfig, k *kernel.Kernel, dataDir string) *Telegram {
 	return &Telegram{
 		cfg:     cfg,
 		kernel:  k,
@@ -71,7 +77,7 @@ func NewTelegram(cfg config.TelegramConfig, k *kernel.Kernel) *Telegram {
 		base:    "https://api.telegram.org/bot" + cfg.BotToken,
 		token:   cfg.BotToken,
 		pending: map[string]*approval{},
-		sem:     make(chan struct{}, maxConcurrentHandlers),
+		dataDir: dataDir,
 	}
 }
 
@@ -139,6 +145,9 @@ func (t *Telegram) api(ctx context.Context, method string, params url.Values) (*
 }
 
 func (t *Telegram) send(ctx context.Context, chatID int64, text string) error {
+	if t.sendHook != nil {
+		return t.sendHook(ctx, chatID, text)
+	}
 	// Telegram caps messages at 4096 chars; split on rune boundaries so a
 	// multi-byte character is never cut in half.
 	for len(text) > 0 {
@@ -299,18 +308,44 @@ func (t *Telegram) answerApproval(chatID int64, text string) bool {
 	return true
 }
 
-// Run long-polls updates until ctx is cancelled.
+// Run long-polls updates until ctx is cancelled. Accepted messages are written
+// to a durable spool BEFORE being acted on, so nothing is dropped under load or
+// lost in a crash; a separate drainer processes the spool in order.
 func (t *Telegram) Run(ctx context.Context) error {
 	if len(t.cfg.AllowedChatIDs) == 0 {
 		return fmt.Errorf("telegram: allowed_chat_ids is empty — refusing to start an open bot (add your chat ID to config)")
 	}
+
+	// Durable inbound spool (skipped only in tests with an empty dataDir).
+	if t.dataDir != "" {
+		sp, err := openSpool(t.dataDir)
+		if err != nil {
+			return fmt.Errorf("telegram: open spool: %w", err)
+		}
+		t.spool = sp
+		defer sp.close()
+	}
+
+	// Drainer: process spooled messages in order, committing after each. On
+	// restart it first replays anything the previous run captured but didn't
+	// finish.
+	drainCtx, stopDrain := context.WithCancel(ctx)
+	defer stopDrain()
+	t.wg.Add(1)
+	go t.drain(drainCtx)
+
+	// Resume the long-poll offset from the last durably-spooled update, so the
+	// server never redelivers a message already on disk.
 	var offset int64
+	if t.spool != nil {
+		offset = t.spool.lastSpooled() + 1
+	}
 	backoff := time.Second
 	const maxBackoff = 5 * time.Minute
 
 	log.Printf("telegram: long-polling started (allowlist: %d chats, %d users)",
 		len(t.cfg.AllowedChatIDs), len(t.cfg.AllowedUserIDs))
-	defer t.wg.Wait() // do not exit while a handler is mid-turn
+	defer t.wg.Wait() // do not exit while the drainer or a handler is mid-turn
 
 	for {
 		select {
@@ -376,38 +411,62 @@ func (t *Telegram) Run(ctx context.Context) error {
 				continue // whitespace-only message: nothing to do
 			}
 
-			// Approval replies short-circuit before reaching the kernel.
+			// Approval replies short-circuit before reaching the kernel — they
+			// are control messages for a live waiter, not queued work.
 			if t.answerApproval(chatID, text) {
 				continue
 			}
 
-			t.dispatch(ctx, chatID, text)
+			// Durably capture the message before acting. If the spool write
+			// fails, DON'T advance past it — better to retry than to drop.
+			if t.spool != nil {
+				if err := t.spool.append(spoolItem{UpdateID: u.UpdateID, ChatID: chatID, Text: text}); err != nil {
+					log.Printf("telegram: spool append failed (%v); will retry", err)
+					offset = u.UpdateID // re-fetch this update next poll
+					break
+				}
+			} else {
+				t.handleSpooled(ctx, chatID, text) // no-spool path (tests)
+			}
 		}
 	}
 }
 
-// dispatch runs a handler, bounded by a worker pool. An unbounded goroutine per
-// message let one allowlisted chat multiply provider spend and OOM the daemon.
-func (t *Telegram) dispatch(ctx context.Context, chatID int64, text string) {
-	select {
-	case t.sem <- struct{}{}:
-	case <-ctx.Done():
-		return
-	default:
-		_ = t.send(ctx, chatID, "gcrab is busy with earlier messages; try again shortly.")
+// drain processes spooled messages one at a time, in order, committing each
+// only after it is fully handled. A crash mid-handle leaves the message
+// un-committed, so it is reprocessed on restart (at-least-once) rather than lost.
+func (t *Telegram) drain(ctx context.Context) {
+	defer t.wg.Done()
+	if t.spool == nil {
 		return
 	}
-	t.wg.Add(1)
-	go func() {
-		defer func() {
-			<-t.sem
-			t.wg.Done()
-			if r := recover(); r != nil {
-				log.Printf("telegram: handler panic for chat %d: %v", chatID, r)
+	for {
+		for _, it := range t.spool.pending() {
+			select {
+			case <-ctx.Done():
+				return
+			default:
 			}
-		}()
-		t.handle(ctx, chatID, text)
+			t.handleSpooled(ctx, it.ChatID, it.Text)
+			t.spool.commit()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.spool.notify:
+		case <-time.After(2 * time.Second): // safety re-check
+		}
+	}
+}
+
+// handleSpooled runs one message's turn with panic isolation.
+func (t *Telegram) handleSpooled(ctx context.Context, chatID int64, text string) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("telegram: handler panic for chat %d: %v", chatID, r)
+		}
 	}()
+	t.handle(ctx, chatID, text)
 }
 
 func (t *Telegram) handle(ctx context.Context, chatID int64, text string) {

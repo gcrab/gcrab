@@ -9,6 +9,7 @@
 //	gcrab replay    print the linear event history of a session
 //	gcrab sessions  list sessions
 //	gcrab budget    show today's spend and the configured caps
+//	gcrab migrate   import an existing OpenClaw/Hermes install
 //	gcrab version   print version
 package main
 
@@ -18,6 +19,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/gcrab/gcrab/internal/budget"
@@ -27,6 +29,7 @@ import (
 	"github.com/gcrab/gcrab/internal/eventlog"
 	"github.com/gcrab/gcrab/internal/kernel"
 	"github.com/gcrab/gcrab/internal/memory"
+	"github.com/gcrab/gcrab/internal/migrate"
 	"github.com/gcrab/gcrab/internal/policy"
 	"github.com/gcrab/gcrab/internal/provider"
 	"github.com/gcrab/gcrab/internal/tools"
@@ -60,6 +63,8 @@ func main() {
 		cmdSessions()
 	case "budget":
 		cmdBudget()
+	case "migrate":
+		cmdMigrate()
 	case "version":
 		fmt.Println("gcrab", version)
 	default:
@@ -89,6 +94,7 @@ usage: gcrab <command>
   replay    print linear event history: gcrab replay <session>
   sessions  list known sessions
   budget    show today's spend and the configured caps
+  migrate   import an OpenClaw/Hermes install: gcrab migrate <dir> [--from auto|openclaw|hermes] [--dry-run] [--force]
   version   print version`)
 }
 
@@ -98,6 +104,11 @@ func mustLoad() config.Config {
 		fmt.Fprintln(os.Stderr, "config error:", err)
 		fmt.Fprintln(os.Stderr, "run `gcrab doctor` for details, or `gcrab init` to create a starter config.")
 		os.Exit(1)
+	}
+	// Schema migration is not fatal, but the operator must SEE what changed
+	// (a renamed field, or a config newer than this binary).
+	for _, d := range cfg.Deprecations {
+		fmt.Fprintln(os.Stderr, "config notice:", d)
 	}
 	return cfg
 }
@@ -185,7 +196,7 @@ func cmdRun() {
 	// no global one. This also removes the old init dance (*tg = *New(...)),
 	// which copied a struct containing a live mutex and map.
 	k := buildKernel(cfg, nil)
-	tg := channel.NewTelegram(cfg.Telegram, k)
+	tg := channel.NewTelegram(cfg.Telegram, k, cfg.DataDir)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -232,6 +243,108 @@ func cmdSessions() {
 	}
 	for _, s := range sessions {
 		fmt.Println(s)
+	}
+}
+
+// cmdMigrate imports an OpenClaw or Hermes install into gcrab's config + memory.
+// It writes a fresh config from gcrab's safe defaults (never merging into an
+// existing one), refuses to clobber an existing config.json without --force, and
+// prints a full mapped/skipped/secrets report so the operator can trust it.
+func cmdMigrate() {
+	args := os.Args[2:]
+	from := migrate.Auto
+	dryRun, force := false, false
+	var srcDir string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--from", "-from":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "migrate: --from needs a value (auto|openclaw|hermes)")
+				os.Exit(2)
+			}
+			i++
+			switch args[i] {
+			case "auto":
+				from = migrate.Auto
+			case "openclaw":
+				from = migrate.OpenClaw
+			case "hermes":
+				from = migrate.Hermes
+			default:
+				fmt.Fprintln(os.Stderr, "migrate: --from must be auto|openclaw|hermes, got", args[i])
+				os.Exit(2)
+			}
+		case "--dry-run":
+			dryRun = true
+		case "--force":
+			force = true
+		default:
+			if strings.HasPrefix(args[i], "-") {
+				fmt.Fprintln(os.Stderr, "migrate: unknown flag", args[i])
+				os.Exit(2)
+			}
+			srcDir = args[i]
+		}
+	}
+	if srcDir == "" {
+		fmt.Fprintln(os.Stderr, "usage: gcrab migrate <dir> [--from auto|openclaw|hermes] [--dry-run] [--force]")
+		os.Exit(2)
+	}
+
+	base := config.Default()
+	cfg, mem, rep, err := migrate.Import(srcDir, from, base)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "migrate:", err)
+		os.Exit(1)
+	}
+
+	// Report first — the operator sees exactly what did and didn't map.
+	fmt.Printf("gcrab migrate — source %s (%s)\n", srcDir, rep.Detected)
+	printList("mapped", rep.Mapped)
+	printList("skipped (needs your attention)", rep.Skipped)
+	printList("secrets (set these as environment variables)", rep.Secrets)
+
+	if err := cfg.Validate(); err != nil {
+		fmt.Fprintln(os.Stderr, "\nmigrate: imported config is invalid:", err)
+		fmt.Fprintln(os.Stderr, "nothing was written; fix the source or import fewer fields.")
+		os.Exit(1)
+	}
+
+	if dryRun {
+		fmt.Println("\n--dry-run: nothing written. Re-run without --dry-run to apply.")
+		return
+	}
+
+	// Refuse to overwrite an existing config unless forced.
+	cfgPath := config.Path()
+	if _, err := os.Stat(cfgPath); err == nil && !force {
+		fmt.Fprintf(os.Stderr, "\nmigrate: %s already exists — re-run with --force to overwrite (a backup is NOT made).\n", cfgPath)
+		os.Exit(1)
+	}
+	if err := cfg.Save(); err != nil {
+		fmt.Fprintln(os.Stderr, "\nmigrate: writing config:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("\nwrote %s\n", cfgPath)
+
+	if mem != "" {
+		store := memory.New(cfg.DataDir, cfg.Agent.MemoryMaxBytes)
+		if err := store.Seed(memory.DefaultNamespace, mem); err != nil {
+			fmt.Fprintln(os.Stderr, "migrate: seeding memory:", err)
+		} else {
+			fmt.Printf("seeded memory → %s\n", store.Path(memory.DefaultNamespace))
+		}
+	}
+	fmt.Println("\nnext: set any secrets listed above, then run `gcrab doctor`.")
+}
+
+func printList(title string, items []string) {
+	if len(items) == 0 {
+		return
+	}
+	fmt.Printf("\n%s:\n", title)
+	for _, it := range items {
+		fmt.Printf("  • %s\n", it)
 	}
 }
 
