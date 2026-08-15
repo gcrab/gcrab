@@ -166,7 +166,7 @@ func Default() Config {
 		// Caps off by default (opt-in so we never surprise a long task), but the
 		// meter is ON — you can always see spend climbing, which the incumbents
 		// hide. Set daily_usd to turn the brake on.
-		Limits: LimitsConfig{ShowMeter: true},
+		Limits:  LimitsConfig{ShowMeter: true},
 		DataDir: filepath.Join(home, ".gcrab"),
 	}
 }
