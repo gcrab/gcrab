@@ -16,7 +16,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -37,14 +39,18 @@ import (
 
 // version is the compiled-in fallback; release builds override it via
 // -X main.version=$(git describe) from the Makefile.
-var version = "0.1.5"
+var version = "0.1.6"
 
 func main() {
 	if len(os.Args) < 2 {
-		usage()
+		usage(os.Stderr)
 		os.Exit(2)
 	}
 	switch os.Args[1] {
+	case "help", "--help", "-h":
+		// An explicit help request is a success, and its output is not an error:
+		// print to stdout and exit 0 (was: usage on stderr, exit 2).
+		usage(os.Stdout)
 	case "init":
 		cmdInit()
 	case "doctor":
@@ -68,7 +74,7 @@ func main() {
 	case "version":
 		fmt.Println("gcrab", version)
 	default:
-		usage()
+		usage(os.Stderr)
 		os.Exit(2)
 	}
 }
@@ -80,9 +86,9 @@ const banner = `   [¬     ¬]
     /|___|\
    ^ ^   ^ ^`
 
-func usage() {
-	fmt.Fprintln(os.Stderr, banner)
-	fmt.Fprintln(os.Stderr, `
+func usage(w io.Writer) {
+	fmt.Fprintln(w, banner)
+	fmt.Fprintln(w, `
 gcrab — a small, safe, replayable self-hosted agent
 
 usage: gcrab <command>
@@ -95,7 +101,39 @@ usage: gcrab <command>
   sessions  list known sessions
   budget    show today's spend and the configured caps
   migrate   import an OpenClaw/Hermes install: gcrab migrate <dir> [--from auto|openclaw|hermes] [--dry-run] [--force]
-  version   print version`)
+  version   print version
+  help      show this help`)
+}
+
+// credHint returns an actionable message when the selected provider needs an API
+// key that isn't set, so `gcrab chat`/`run` fail with guidance instead of a raw
+// upstream 401. Empty string means credentials look usable — including local
+// models (Ollama, llama.cpp), which need no key.
+func credHint(cfg config.Config) string {
+	switch cfg.Provider {
+	case "anthropic":
+		if cfg.Anthropic.APIKey == "" {
+			return "no Anthropic API key set — export GCRAB_ANTHROPIC_API_KEY=sk-ant-… (or edit " +
+				config.Path() + "), then run `gcrab doctor`. To run keyless, switch to a local model (provider=openai-compat → Ollama)."
+		}
+	case "openai-compat":
+		if cfg.OpenAI.APIKey == "" && !isLocalEndpoint(cfg.OpenAI.BaseURL) {
+			return "no API key set for the remote endpoint " + cfg.OpenAI.BaseURL +
+				" — export GCRAB_OPENAI_COMPAT_API_KEY=… (or edit " + config.Path() + "), then run `gcrab doctor`."
+		}
+	}
+	return ""
+}
+
+// isLocalEndpoint reports whether a base URL points at a loopback/local host,
+// where an empty API key is normal (a local model server).
+func isLocalEndpoint(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	h := u.Hostname()
+	return h == "localhost" || h == "127.0.0.1" || h == "0.0.0.0" || h == "::1" || strings.HasSuffix(h, ".local")
 }
 
 func mustLoad() config.Config {
@@ -174,6 +212,12 @@ func cmdInit() {
 
 func cmdChat() {
 	cfg := mustLoad()
+	// Preflight the provider credential so a new user gets a clear instruction
+	// instead of a cryptic upstream 401 on their first message.
+	if h := credHint(cfg); h != "" {
+		fmt.Fprintln(os.Stderr, "gcrab: "+h)
+		os.Exit(1)
+	}
 	// The CLI is both REPL and approver; wire the approver first, then give it
 	// the kernel, avoiding a struct copy of a type holding live state.
 	cli := &channel.CLI{}
@@ -190,6 +234,11 @@ func cmdRun() {
 	cfg := mustLoad()
 	if !cfg.Telegram.Enabled {
 		fmt.Fprintln(os.Stderr, "no channels enabled: set telegram.enabled=true in", config.Path())
+		os.Exit(1)
+	}
+	// Don't start a long-running daemon that will 401 on every message.
+	if h := credHint(cfg); h != "" {
+		fmt.Fprintln(os.Stderr, "gcrab: "+h)
 		os.Exit(1)
 	}
 	// Telegram supplies a per-chat approver at call time, so the kernel needs
