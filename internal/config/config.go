@@ -249,6 +249,30 @@ func hostIs(rawURL, want string) bool {
 	return h == want || strings.HasSuffix(h, "."+want)
 }
 
+// hostedProvidersNeedingKey are openai-compat endpoints known to require an API
+// key. We deliberately do NOT try to enumerate "local" hosts — LAN IPs, docker
+// service names, Tailscale addresses, and loopback are all valid keyless
+// endpoints for a self-hosted model — so only a KNOWN paid cloud is flagged;
+// anything else is left alone (an unreachable local server fails at connect
+// time, which is not a credential problem).
+var hostedProvidersNeedingKey = []string{
+	"api.openai.com", "openrouter.ai", "api.groq.com", "api.mistral.ai",
+	"api.together.xyz", "api.together.ai", "api.deepinfra.com", "api.fireworks.ai",
+	"generativelanguage.googleapis.com", "api.perplexity.ai", "api.cohere.ai", "api.x.ai",
+}
+
+// RemoteEndpointNeedsKey reports whether an openai-compat base URL points at a
+// known hosted provider that requires an API key. Used to warn (before a call)
+// only when a key is genuinely required — never for local/self-hosted endpoints.
+func RemoteEndpointNeedsKey(baseURL string) bool {
+	for _, h := range hostedProvidersNeedingKey {
+		if hostIs(baseURL, h) {
+			return true
+		}
+	}
+	return false
+}
+
 func applyEnv(c *Config) {
 	if v := os.Getenv("GCRAB_ANTHROPIC_API_KEY"); v != "" {
 		c.Anthropic.APIKey = v

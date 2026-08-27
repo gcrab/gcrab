@@ -68,7 +68,14 @@ func Run() (string, bool) {
 			add("provider credentials", true, false, "anthropic key present ("+mask(cfg.Anthropic.APIKey)+")")
 		}
 	case "openai-compat":
-		add("provider credentials", true, false, "openai-compat endpoint "+cfg.OpenAI.BaseURL)
+		// Local/self-hosted endpoints are keyless by design; only a known paid
+		// remote without a key is a failure (kept consistent with the chat/run
+		// preflight so doctor actually corroborates that hint).
+		if cfg.OpenAI.APIKey == "" && config.RemoteEndpointNeedsKey(cfg.OpenAI.BaseURL) {
+			add("provider credentials", false, false, "openai-compat endpoint "+cfg.OpenAI.BaseURL+" requires an API key but none is set (export GCRAB_OPENAI_COMPAT_API_KEY)")
+		} else {
+			add("provider credentials", true, false, "openai-compat endpoint "+cfg.OpenAI.BaseURL)
+		}
 	}
 
 	// Provider reachability (HEAD/TCP-level; no tokens spent)

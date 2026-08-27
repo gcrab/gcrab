@@ -120,3 +120,36 @@ func TestValidateRejectsBadModes(t *testing.T) {
 		t.Error("unknown provider must be rejected")
 	}
 }
+
+func TestRemoteEndpointNeedsKey(t *testing.T) {
+	// Known paid remotes (and their subdomains) require a key.
+	for _, u := range []string{
+		"https://openrouter.ai/api/v1", "https://api.openai.com/v1",
+		"https://api.groq.com/openai/v1", "https://generativelanguage.googleapis.com/v1beta",
+	} {
+		if !RemoteEndpointNeedsKey(u) {
+			t.Errorf("%q should require a key", u)
+		}
+	}
+	// Self-hosted / local / unknown endpoints must NOT be flagged.
+	for _, u := range []string{
+		"http://127.0.0.1:11434/v1", "http://192.168.1.50:11434/v1",
+		"http://ollama:11434/v1", "http://host.docker.internal:11434/v1",
+		"http://my-rig.lan/v1", "",
+	} {
+		if RemoteEndpointNeedsKey(u) {
+			t.Errorf("%q should NOT be flagged", u)
+		}
+	}
+	// Subdomain-spoof safety: a path/host that merely CONTAINS a provider name
+	// must not match (the reason hostIs parses the host).
+	for _, u := range []string{
+		"https://evil.example.com/openrouter.ai",
+		"https://openrouter.ai.evil.com/v1",
+		"http://not-openai.com/v1",
+	} {
+		if RemoteEndpointNeedsKey(u) {
+			t.Errorf("spoof %q must NOT match a known provider", u)
+		}
+	}
+}

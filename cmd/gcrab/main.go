@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -107,33 +106,28 @@ usage: gcrab <command>
 
 // credHint returns an actionable message when the selected provider needs an API
 // key that isn't set, so `gcrab chat`/`run` fail with guidance instead of a raw
-// upstream 401. Empty string means credentials look usable — including local
-// models (Ollama, llama.cpp), which need no key.
+// upstream 401. Empty string means credentials look usable.
+//
+// For openai-compat we flag ONLY known paid remotes (openrouter, api.openai.com,
+// …). Self-hosted endpoints — loopback, LAN IPs, docker service names, Tailscale
+// — are keyless by design and must never be blocked; if such a server is down,
+// that surfaces as a connect error at call time, which is not a credential
+// problem. (This inversion fixes an earlier bug that blocked any non-loopback
+// local model.)
 func credHint(cfg config.Config) string {
 	switch cfg.Provider {
 	case "anthropic":
 		if cfg.Anthropic.APIKey == "" {
 			return "no Anthropic API key set — export GCRAB_ANTHROPIC_API_KEY=sk-ant-… (or edit " +
-				config.Path() + "), then run `gcrab doctor`. To run keyless, switch to a local model (provider=openai-compat → Ollama)."
+				config.Path() + "), then run `gcrab doctor`. To run keyless, use a local model (provider=openai-compat → Ollama)."
 		}
 	case "openai-compat":
-		if cfg.OpenAI.APIKey == "" && !isLocalEndpoint(cfg.OpenAI.BaseURL) {
-			return "no API key set for the remote endpoint " + cfg.OpenAI.BaseURL +
-				" — export GCRAB_OPENAI_COMPAT_API_KEY=… (or edit " + config.Path() + "), then run `gcrab doctor`."
+		if cfg.OpenAI.APIKey == "" && config.RemoteEndpointNeedsKey(cfg.OpenAI.BaseURL) {
+			return "no API key set for " + cfg.OpenAI.BaseURL +
+				" — export GCRAB_OPENAI_COMPAT_API_KEY=… (or edit " + config.Path() + "). Local models (Ollama, llama.cpp) need no key."
 		}
 	}
 	return ""
-}
-
-// isLocalEndpoint reports whether a base URL points at a loopback/local host,
-// where an empty API key is normal (a local model server).
-func isLocalEndpoint(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	h := u.Hostname()
-	return h == "localhost" || h == "127.0.0.1" || h == "0.0.0.0" || h == "::1" || strings.HasSuffix(h, ".local")
 }
 
 func mustLoad() config.Config {

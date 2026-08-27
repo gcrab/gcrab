@@ -29,50 +29,51 @@ func TestCredHint(t *testing.T) {
 		t.Fatalf("anthropic with key should be silent, got %q", h)
 	}
 
-	// openai-compat + local endpoint + no key -> silent (Ollama needs no key)
-	c = base()
-	c.Provider = "openai-compat"
-	c.OpenAI.APIKey = ""
-	c.OpenAI.BaseURL = "http://127.0.0.1:11434/v1"
-	if h := credHint(c); h != "" {
-		t.Fatalf("local openai-compat w/o key should be silent, got %q", h)
+	// openai-compat + keyless self-hosted endpoints MUST stay silent. These are
+	// the exact cases an earlier loopback-only heuristic wrongly blocked
+	// (regression guard): loopback, LAN IP, docker service name, tailscale,
+	// uppercase host, trailing dot.
+	for _, base := range []string{
+		"http://127.0.0.1:11434/v1",
+		"http://localhost:8080/v1",
+		"http://192.168.1.50:11434/v1", // LAN box
+		"http://10.0.0.5:11434/v1",     // LAN box
+		"http://ollama:11434/v1",       // docker-compose service name
+		"http://host.docker.internal:11434/v1",
+		"http://100.100.1.1:11434/v1", // tailscale CGNAT
+		"http://LOCALHOST:11434/v1",   // uppercase
+		"http://my-gpu-rig.lan/v1",
+	} {
+		c = config.Default()
+		c.Provider = "openai-compat"
+		c.OpenAI.APIKey = ""
+		c.OpenAI.BaseURL = base
+		if h := credHint(c); h != "" {
+			t.Fatalf("keyless self-hosted %q must NOT be flagged, got %q", base, h)
+		}
 	}
 
-	// openai-compat + remote endpoint + no key -> hint
-	c = base()
-	c.Provider = "openai-compat"
-	c.OpenAI.APIKey = ""
-	c.OpenAI.BaseURL = "https://openrouter.ai/api/v1"
-	if h := credHint(c); h == "" || !strings.Contains(h, "GCRAB_OPENAI_COMPAT_API_KEY") {
-		t.Fatalf("remote openai-compat w/o key should hint, got %q", h)
+	// openai-compat + KNOWN paid remote + no key -> hint
+	for _, base := range []string{
+		"https://openrouter.ai/api/v1",
+		"https://api.openai.com/v1",
+		"https://api.groq.com/openai/v1",
+	} {
+		c = config.Default()
+		c.Provider = "openai-compat"
+		c.OpenAI.APIKey = ""
+		c.OpenAI.BaseURL = base
+		if h := credHint(c); h == "" || !strings.Contains(h, "GCRAB_OPENAI_COMPAT_API_KEY") {
+			t.Fatalf("known remote %q w/o key should hint, got %q", base, h)
+		}
 	}
 
-	// openai-compat + remote endpoint + key -> silent
-	c = base()
+	// known remote + key -> silent
+	c = config.Default()
 	c.Provider = "openai-compat"
 	c.OpenAI.APIKey = "sk-or-xxx"
 	c.OpenAI.BaseURL = "https://openrouter.ai/api/v1"
 	if h := credHint(c); h != "" {
-		t.Fatalf("remote openai-compat with key should be silent, got %q", h)
-	}
-}
-
-func TestIsLocalEndpoint(t *testing.T) {
-	local := []string{
-		"http://127.0.0.1:11434/v1", "http://localhost:8080", "http://0.0.0.0:1234",
-		"http://[::1]:11434/v1", "http://ollama.local/v1",
-	}
-	remote := []string{
-		"https://openrouter.ai/api/v1", "https://api.openai.com/v1", "https://example.com",
-	}
-	for _, u := range local {
-		if !isLocalEndpoint(u) {
-			t.Errorf("%q should be local", u)
-		}
-	}
-	for _, u := range remote {
-		if isLocalEndpoint(u) {
-			t.Errorf("%q should be remote", u)
-		}
+		t.Fatalf("known remote with key should be silent, got %q", h)
 	}
 }
