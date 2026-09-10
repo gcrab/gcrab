@@ -28,13 +28,13 @@ gcrab exists because the big self-hosted agents got heavy: multi-hundred-MB inst
 ## Design principles
 
 1. **Hard context budget + a spend cap that *halts*.** The context compiler enforces a token ceiling before **every** provider call — including every round inside a tool loop, where feature-rich agents let context grow without bound (trims are logged, never silent; default 8K, local-model friendly). And set `limits.daily_usd` (or `daily_tokens`) and gcrab **stops before the call that would cross it** — a brake, not a gauge. The daily total is persisted, so a restart can't reset the meter. A token/$ meter rides on every reply.
-2. **Replayable event log.** Session history is *derived* from an append-only JSONL log — there is no separate mutable store to poison. Every event carries a monotonic sequence number, so a missing record shows up as a `GAP` at replay instead of passing as continuity. `gcrab replay <session>` shows exactly what happened, including every policy decision.
+2. **Replayable event log.** Session history is *derived* from an append-only JSONL log — there is no separate mutable store to poison. Every event carries a monotonic sequence number **and a SHA-256 link to the record before it**, so the log is tamper-*evident*: editing, reordering, or deleting any entry breaks the chain and `gcrab verify` names the exact record. Sequence numbers alone can't do that — an editor renumbers freely. `gcrab replay <session>` shows exactly what happened, including every policy decision.
 3. **Policy outside the tools.** Exec goes through the policy engine every time, in every mode, on every backend. The deny backstop is the union of gcrab's built-in rules and yours: config is **additive and cannot shrink it**, so "cannot be disabled" is true by construction. It covers destructive commands and all three remote-code-execution shapes — `curl … | sh`, download-then-run, and `eval "$(curl …)"` — for shells *and* interpreters (python, perl, node, …).
 4. **Out-of-band approvals.** Approval is a question to the *operator*. On Telegram it is bound to the requesting chat and correlated by a **per-request nonce** you must quote back, so a stale answer, a concurrent request, or a different chat cannot satisfy it. On the terminal, buffered input is discarded before the prompt is drawn, so pasted text cannot pre-answer it. Nothing the model outputs reaches this path.
-5. **Deny-by-default channels.** An empty Telegram allowlist means the bot refuses to start — not that it's open to the world. `allowed_user_ids` additionally gates *who* may speak inside an allowed group, since a group chat ID would otherwise make every member an operator.
-6. **Plaintext, bounded memory.** One human-editable `MEMORY.md` with a byte cap, written atomically. No database, no embeddings. Symlink it into a git repo if you want versioned memory.
+5. **Deny-by-default channels.** An empty Telegram allowlist means the bot refuses to start — not that it's open to the world. A **group** chat additionally requires `allowed_user_ids`: without it gcrab refuses the group outright, because allowlisting a group ID would otherwise make every member an operator *and* an approver. A private chat needs no sender list — the chat ID is one human.
+6. **Plaintext, bounded memory — isolated per conversation.** Human-editable markdown with a byte cap, written atomically, one file per namespace under `<data_dir>/memory/` so two projects can't cross-contaminate. No database, no embeddings. Put it in a git repo if you want versioned memory.
 7. **Workspace jail.** File tools cannot touch anything outside the workspace directory: paths are lexically contained, **no path component may be a symlink**, and opens use `O_NOFOLLOW`. The workspace is required to live outside the data directory, so even a jail failure cannot reach `config.json` or the event log.
-8. **exec is contained.** Commands run with a minimal environment (never gcrab's own API keys), in their own process group so the timeout kills the whole tree, with output bounded as it streams rather than after the fact.
+8. **exec is constrained — and honestly labelled.** Commands run with a minimal environment (never gcrab's own API keys), in their own process group so the timeout kills the whole tree, with output bounded as it streams. The policy engine also refuses any command that *names the data directory*, so exec cannot read `config.json` or rewrite the memory that is re-injected into every prompt. This is defense-in-depth, **not** an OS sandbox: gcrab does not yet confine exec with Landlock/seccomp, and does not claim to.
 
 ## Quickstart
 
@@ -103,6 +103,7 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
 | `gcrab replay <session>` | Print linear event history (messages, tool calls, policy decisions, token counts) |
 | `gcrab sessions` | List sessions |
 | `gcrab budget` | Show today's spend and the configured caps |
+| `gcrab verify [session]` | Re-hash the event log and report any tampering (exit 1 if broken) |
 
 ## Configuration reference
 

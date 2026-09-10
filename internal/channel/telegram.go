@@ -181,9 +181,17 @@ func (t *Telegram) chatAllowed(chatID int64) bool {
 // senderAllowed enforces the optional per-user allowlist. Without it, adding
 // the bot to an allowlisted GROUP makes every member of that group an operator
 // — and an approver.
-func (t *Telegram) senderAllowed(userID int64) bool {
+// senderAllowed enforces the optional per-user allowlist.
+//
+// chatType is the Telegram chat type ("private", "group", "supergroup",
+// "channel"). In a PRIVATE chat the chat id already identifies exactly one
+// human, so the chat allowlist is a sufficient gate. In a GROUP it is not:
+// allowlisting a group id would otherwise promote every current and future
+// member to operator — and to approver, since approvals are answered in-chat.
+// So a group requires an explicit sender allowlist; without one we fail closed.
+func (t *Telegram) senderAllowed(userID int64, chatType string) bool {
 	if len(t.cfg.AllowedUserIDs) == 0 {
-		return true // not configured: chat allowlist is the only gate
+		return chatType == "" || chatType == "private"
 	}
 	for _, id := range t.cfg.AllowedUserIDs {
 		if id == userID {
@@ -402,8 +410,13 @@ func (t *Telegram) Run(ctx context.Context) error {
 			if u.Message.From != nil {
 				userID = u.Message.From.ID
 			}
-			if !t.senderAllowed(userID) {
-				log.Printf("telegram: ignored message from non-allowlisted sender %d in chat %d", userID, chatID)
+			if !t.senderAllowed(userID, u.Message.Chat.Type) {
+				if len(t.cfg.AllowedUserIDs) == 0 {
+					log.Printf("telegram: REFUSING %s chat %d — allowlisting a group would make every member an operator and approver; set telegram.allowed_user_ids",
+						u.Message.Chat.Type, chatID)
+				} else {
+					log.Printf("telegram: ignored message from non-allowlisted sender %d in chat %d", userID, chatID)
+				}
 				continue
 			}
 			text := strings.TrimSpace(u.Message.Text)

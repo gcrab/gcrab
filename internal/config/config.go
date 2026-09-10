@@ -178,10 +178,13 @@ func Default() Config {
 			ExecTimeoutSeconds: 60,
 			DenySubstrings:     DefaultDenySubstrings,
 		},
-		// Caps off by default (opt-in so we never surprise a long task), but the
-		// meter is ON — you can always see spend climbing, which the incumbents
-		// hide. Set daily_usd to turn the brake on.
-		Limits:  LimitsConfig{ShowMeter: true},
+		// A DEFAULT BRAKE, not just a gauge. gcrab's whole cost claim is "you
+		// cannot blow the budget"; shipping with every cap at 0 made that true
+		// only for operators who went and set one, which is exactly the
+		// criticism gcrab levels at the incumbents. $5/day is deliberately low
+		// enough to stop a runaway overnight and high enough for real use;
+		// raise it in config, and `gcrab doctor` always shows the active cap.
+		Limits:  LimitsConfig{ShowMeter: true, DailyUSD: 5.00},
 		DataDir: filepath.Join(home, ".gcrab"),
 	}
 }

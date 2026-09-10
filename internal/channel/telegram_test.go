@@ -251,23 +251,28 @@ func TestTokenIsRedactedFromErrors(t *testing.T) {
 	}
 }
 
-// Chat allowlisting alone authorises an entire group; the sender allowlist must
-// gate individuals when configured.
+// The sender allowlist gates individuals when configured. When it is NOT
+// configured, a private chat still passes (the chat id is one human) but a
+// group must fail closed — allowlisting a group id would otherwise promote
+// every member to operator and approver.
 func TestSenderAllowlist(t *testing.T) {
 	f := newFakeAPI(t)
 	tg := newTestTelegram(t, f, config.TelegramConfig{
 		AllowedChatIDs: []int64{100}, AllowedUserIDs: []int64{7},
 	})
-	if !tg.senderAllowed(7) {
+	if !tg.senderAllowed(7, "supergroup") {
 		t.Error("listed user must be allowed")
 	}
-	if tg.senderAllowed(8) {
+	if tg.senderAllowed(8, "supergroup") {
 		t.Error("unlisted user in an allowed group must be rejected")
 	}
 
 	open := newTestTelegram(t, f, config.TelegramConfig{AllowedChatIDs: []int64{100}})
-	if !open.senderAllowed(999) {
-		t.Error("with no user allowlist configured, any sender in an allowed chat passes")
+	if !open.senderAllowed(999, "private") {
+		t.Error("with no user allowlist, a private chat still passes")
+	}
+	if open.senderAllowed(999, "group") {
+		t.Error("with no user allowlist, a GROUP must fail closed")
 	}
 }
 

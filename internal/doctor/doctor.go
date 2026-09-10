@@ -93,7 +93,7 @@ func Run() (string, bool) {
 
 	// Effective deny backstop: operators must be able to SEE that their config
 	// extended the defaults rather than replacing them.
-	pol := policy.New(cfg.Policy)
+	pol := policy.New(cfg.Policy, cfg.DataDir)
 	add("policy", true, false, fmt.Sprintf("exec_mode=%s, %d deny rules active (defaults are always included)",
 		pol.ExecMode(), len(pol.DenyRules())))
 

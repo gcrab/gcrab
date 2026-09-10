@@ -8,6 +8,7 @@ package kernel
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"sort"
@@ -121,6 +122,12 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 	}
 
 	defs := k.tools.Defs()
+	// Tool schemas are sent on EVERY call but were counted in neither the
+	// context budget nor the spend estimate, so both under-reported by a fixed
+	// amount per call. (This is the same fixed-overhead blind spot that makes
+	// tool-heavy agents expensive — gcrab only ships four tools, but the honest
+	// number is the one that includes them.)
+	defsTokens := ctxbudget.EstimateTokens(summarizeDefs(defs))
 	var finalText string
 	var msgIn, msgOut int // token usage accumulated across this message's turns
 	for turn := 0; ; turn++ {
@@ -133,8 +140,10 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		// HARD BUDGET, EVERY CALL. Compile bounds the first request; without
 		// this the tool loop grew the prompt without limit (measured 1.8x over
 		// an 8K budget after 8 rounds, and linear in max_tool_turns).
-		fitted, used, trims := ctxbudget.FitMessages(compiled.System, msgs, k.cfg.Agent.ContextBudgetTokens)
+		fitted, msgTokens, trims := ctxbudget.FitMessages(compiled.System, msgs, k.cfg.Agent.ContextBudgetTokens)
 		logTrims(elog, trims)
+		// What actually goes on the wire = messages + tool schemas.
+		used := msgTokens + defsTokens
 
 		// Backstop: the ceiling is a guarantee, so trust nothing. If the
 		// compiler could not get the prompt under budget (a pathological turn),
@@ -197,6 +206,22 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 			k.ledger.Record(session, callIn, callOut)
 		}
 
+		// Reconcile estimate vs actual. The cap is pre-checked against an
+		// ESTIMATE, so a provider that returns far more than we predicted can
+		// overshoot inside a single call — the spend is already made and cannot
+		// be un-made. Two things keep that honest: the ledger records the ACTUAL
+		// (so every later call is checked against truth, and the cap still
+		// halts), and a material overshoot is written to the audit trail instead
+		// of disappearing. Never claim gcrab "cannot overshoot" — claim it
+		// cannot KEEP overshooting.
+		if est := used + k.cfg.Agent.MaxOutputTokens; est > 0 && callIn+callOut > 2*est {
+			_ = elog.Append(eventlog.Error, "budget estimate overshoot: provider usage far exceeded the pre-call estimate", map[string]any{
+				"estimated_tokens": est,
+				"actual_tokens":    callIn + callOut,
+				"overshoot_ratio":  float64(callIn+callOut) / float64(est),
+			})
+		}
+
 		if resp.Text != "" {
 			if finalText != "" {
 				finalText += "\n"
@@ -256,6 +281,17 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		}
 	}
 	return reply, nil
+}
+
+// summarizeDefs renders the tool schemas the way they are sent to the provider,
+// so their token cost can be estimated and charged to the budget rather than
+// silently omitted from it.
+func summarizeDefs(defs []provider.ToolDef) string {
+	b, err := json.Marshal(defs)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // summarizeToolInput renders a tool call as one readable line for the event log

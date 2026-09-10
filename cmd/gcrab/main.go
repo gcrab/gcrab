@@ -70,6 +70,8 @@ func main() {
 		cmdBudget()
 	case "migrate":
 		cmdMigrate()
+	case "verify":
+		cmdVerify()
 	case "version":
 		fmt.Println("gcrab", version)
 	default:
@@ -100,6 +102,7 @@ usage: gcrab <command>
   sessions  list known sessions
   budget    show today's spend and the configured caps
   migrate   import an OpenClaw/Hermes install: gcrab migrate <dir> [--from auto|openclaw|hermes] [--dry-run] [--force]
+  verify    check the event-log hash chain for tampering: gcrab verify [session]
   version   print version
   help      show this help`)
 }
@@ -157,7 +160,7 @@ func buildKernel(cfg config.Config, approver policy.Approver) *kernel.Kernel {
 		log.Fatal(err)
 	}
 	mem := memory.New(cfg.DataDir, cfg.Agent.MemoryMaxBytes)
-	pol := policy.New(cfg.Policy)
+	pol := policy.New(cfg.Policy, cfg.DataDir)
 	reg := tools.NewRegistry(cfg.Agent, pol, approver, mem)
 	led := newLedger(cfg)
 	// A dollar cap can only be enforced if a price is known for the model.
@@ -389,6 +392,49 @@ func printList(title string, items []string) {
 	for _, it := range items {
 		fmt.Printf("  • %s\n", it)
 	}
+}
+
+// cmdVerify checks the event-log hash chain. "Append-only" is a property of how
+// gcrab writes; tamper-evidence is a property you can CHECK — this is the
+// command that turns "state you can audit" into "state you can prove".
+func cmdVerify() {
+	cfg := mustLoad()
+	sessions := os.Args[2:]
+	if len(sessions) == 0 {
+		all, err := eventlog.Sessions(cfg.DataDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "verify:", err)
+			os.Exit(1)
+		}
+		sessions = all
+	}
+	if len(sessions) == 0 {
+		fmt.Println("no session logs yet.")
+		return
+	}
+	bad := false
+	for _, s := range sessions {
+		st, err := eventlog.VerifyChain(cfg.DataDir, s)
+		if err != nil {
+			fmt.Printf(" ✘ %-28s %v\n", s, err)
+			bad = true
+			continue
+		}
+		switch {
+		case !st.Intact():
+			fmt.Printf(" ✘ %-28s TAMPERED: %s\n", s, st.Detail)
+			bad = true
+		case st.Chained == 0:
+			fmt.Printf(" ⚠ %-28s %d records, unchained (written before hash chaining; not verifiable)\n", s, st.Records)
+		default:
+			fmt.Printf(" ✔ %-28s %d records, chain intact\n", s, st.Records)
+		}
+	}
+	if bad {
+		fmt.Println("\ngcrab verify: FAILURES above — the log no longer matches what gcrab wrote.")
+		os.Exit(1)
+	}
+	fmt.Println("\ngcrab verify: all checked logs are consistent.")
 }
 
 func cmdBudget() {

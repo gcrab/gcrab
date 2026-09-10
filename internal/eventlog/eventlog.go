@@ -22,6 +22,8 @@ package eventlog
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,6 +68,15 @@ type Event struct {
 	Text string `json:"text,omitempty"`
 	// Meta carries structured details (token counts, tool name, exit code...).
 	Meta map[string]any `json:"meta,omitempty"`
+	// Prev is the SHA-256 (hex) of the PREVIOUS record's exact bytes, forming a
+	// hash chain. Sequence numbers detect crashes and gaps; they do not detect
+	// EDITS, because anyone who rewrites history can renumber freely. With the
+	// chain, altering or removing any record breaks every hash after it, so the
+	// log becomes tamper-EVIDENT rather than merely append-only.
+	//
+	// Empty on the first record of a session (genesis) and on logs written
+	// before chaining existed; `gcrab verify` distinguishes those from a break.
+	Prev string `json:"prev,omitempty"`
 }
 
 // Log is an append-only writer for one session. Instances are shared: use Open
@@ -78,6 +89,9 @@ type Log struct {
 	seq  uint64
 	refs int
 	sync bool
+	// lastHash is the hash of the last record written, i.e. the value the NEXT
+	// record carries in Prev.
+	lastHash string
 }
 
 var (
@@ -140,8 +154,8 @@ func Open(dataDir, session string) (*Log, error) {
 	}
 	// Resume the sequence from whatever is already on disk so numbering stays
 	// monotonic across restarts and gaps remain meaningful.
-	seq := lastSeq(path)
-	l := &Log{f: f, path: path, sess: session, seq: seq, refs: 1}
+	seq, lastHash := lastState(path)
+	l := &Log{f: f, path: path, sess: session, seq: seq, refs: 1, lastHash: lastHash}
 	openLogs[path] = l
 	return l, nil
 }
@@ -196,21 +210,22 @@ func lastIndexByte(b []byte, c byte) int {
 	return -1
 }
 
-// lastSeq returns the highest sequence number already recorded, or 0.
+// lastState returns the highest sequence number already recorded and the hash
+// of that last record (the value the next record must carry in Prev), or 0/"".
 //
 // Sequence numbers are assigned monotonically and appended in order, so the max
 // is on the last complete line. This reads only the file's tail rather than the
 // whole log — O(1) instead of O(filesize) — which matters because Open holds a
 // process-global lock and the kernel opens the log once per turn.
-func lastSeq(path string) uint64 {
+func lastState(path string) (uint64, string) {
 	f, err := os.Open(path) // #nosec G304 -- path built from sanitizeSession; see Open.
 	if err != nil {
-		return 0
+		return 0, ""
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil || fi.Size() == 0 {
-		return 0
+		return 0, ""
 	}
 	const tail = 64 * 1024
 	start := fi.Size() - tail
@@ -219,7 +234,7 @@ func lastSeq(path string) uint64 {
 	}
 	buf := make([]byte, fi.Size()-start)
 	if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
-		return 0
+		return 0, ""
 	}
 	// Scan complete lines within the tail from the end; take the first that
 	// parses (the last complete event). A torn final line is skipped.
@@ -227,10 +242,11 @@ func lastSeq(path string) uint64 {
 	for i := len(lines) - 1; i >= 0; i-- {
 		var ev Event
 		if json.Unmarshal([]byte(lines[i]), &ev) == nil {
-			return ev.Seq
+			sum := sha256.Sum256([]byte(lines[i]))
+			return ev.Seq, hex.EncodeToString(sum[:])
 		}
 	}
-	return 0
+	return 0, ""
 }
 
 // Append writes one event. Errors are returned, never swallowed: a log that
@@ -239,7 +255,7 @@ func (l *Log) Append(kind Kind, text string, meta map[string]any) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.seq++
-	ev := Event{Time: time.Now().UTC(), Seq: l.seq, Session: l.sess, Kind: kind, Text: text, Meta: meta}
+	ev := Event{Time: time.Now().UTC(), Seq: l.seq, Session: l.sess, Kind: kind, Text: text, Meta: meta, Prev: l.lastHash}
 	b, err := json.Marshal(ev)
 	if err != nil {
 		l.seq--
@@ -251,6 +267,10 @@ func (l *Log) Append(kind Kind, text string, meta map[string]any) error {
 	if _, err := l.f.Write(b); err != nil {
 		return fmt.Errorf("event log write failed (%s): %w", l.path, err)
 	}
+	// The record is now on disk: it becomes the link the next record commits to.
+	// b excludes the trailing newline, so verification re-hashes the same bytes.
+	sum := sha256.Sum256(b[:len(b)-1])
+	l.lastHash = hex.EncodeToString(sum[:])
 	if l.sync {
 		return l.f.Sync()
 	}
@@ -540,4 +560,76 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// ChainStatus is the result of verifying a session log's hash chain.
+type ChainStatus struct {
+	Records  int    // total parseable records
+	Chained  int    // records carrying a prev-hash link
+	BrokenAt uint64 // sequence number of the first broken link; 0 = intact
+	Detail   string // human-readable explanation of a break
+}
+
+// Intact reports whether the chain is unbroken.
+func (c ChainStatus) Intact() bool { return c.BrokenAt == 0 }
+
+// VerifyChain re-hashes a session log and checks every record's prev-hash
+// against the actual bytes of the record before it. Editing, reordering, or
+// deleting any record breaks the chain from that point on.
+//
+// Logs written before chaining existed carry no prev-hash at all; those are
+// reported as unchained (Chained == 0) rather than broken, so upgrading does
+// not raise a false tamper alarm. Once ANY record is chained, a missing or
+// mismatched link IS reported as a break.
+func VerifyChain(dataDir, session string) (ChainStatus, error) {
+	var st ChainStatus
+	path := filepath.Join(dataDir, "sessions", sanitizeSession(session)+".jsonl")
+	f, err := os.Open(path) // #nosec G304 -- sanitized session id under dataDir/sessions
+	if err != nil {
+		return st, err
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+	prevHash := ""
+	sawChain := false
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(strings.TrimSpace(string(line))) == 0 {
+			continue
+		}
+		raw := make([]byte, len(line))
+		copy(raw, line)
+		var ev Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			continue // tolerate a corrupt line the same way Read does
+		}
+		st.Records++
+		if ev.Prev != "" {
+			sawChain = true
+			st.Chained++
+		}
+		if sawChain && st.BrokenAt == 0 && ev.Prev != prevHash {
+			st.BrokenAt = ev.Seq
+			st.Detail = fmt.Sprintf("record seq=%d expected prev=%s but carries prev=%s — the log was edited, reordered, or truncated at or before this point",
+				ev.Seq, short(prevHash), short(ev.Prev))
+		}
+		sum := sha256.Sum256(raw)
+		prevHash = hex.EncodeToString(sum[:])
+	}
+	if err := sc.Err(); err != nil {
+		return st, err
+	}
+	return st, nil
+}
+
+func short(h string) string {
+	if h == "" {
+		return "(none)"
+	}
+	if len(h) > 12 {
+		return h[:12] + "…"
+	}
+	return h
 }

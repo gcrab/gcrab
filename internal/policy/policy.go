@@ -14,6 +14,8 @@
 package policy
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/gcrab/gcrab/internal/config"
@@ -40,9 +42,23 @@ type Approver interface {
 type Engine struct {
 	cfg  config.PolicyConfig
 	deny []string // defaults ∪ operator additions, lowercased, never empty
+	// protected are paths exec must not name — the data dir above all, which
+	// holds config.json (API keys), the event log, and the memory files that are
+	// re-injected into every prompt. Without this, one `cat` reads the operator's
+	// credentials, and one `>>` gives a prompt-injected turn PERSISTENT standing
+	// orders in every future context.
+	//
+	// This is defense-in-depth, NOT containment: it is textual, so a determined
+	// command can still evade it (relative paths, `cd`, string building). Real
+	// confinement needs an OS boundary (Landlock/seccomp); until gcrab ships one,
+	// do not claim exec is sandboxed.
+	protected []string
 }
 
-func New(cfg config.PolicyConfig) *Engine {
+// New builds the policy engine. protectedPaths are directories exec must not
+// reference (pass the data dir); they are variadic so existing callers and tests
+// keep working unchanged.
+func New(cfg config.PolicyConfig, protectedPaths ...string) *Engine {
 	// Union of defaults and operator entries. Defaults are always present:
 	// an operator can extend the backstop but never remove from it.
 	seen := map[string]bool{}
@@ -61,7 +77,79 @@ func New(cfg config.PolicyConfig) *Engine {
 			deny = append(deny, s)
 		}
 	}
-	return &Engine{cfg: cfg, deny: deny}
+	var protected []string
+	seenP := map[string]bool{}
+	for _, p := range protectedPaths {
+		for _, v := range protectedVariants(p) {
+			if v != "" && !seenP[v] {
+				seenP[v] = true
+				protected = append(protected, v)
+			}
+		}
+	}
+	return &Engine{cfg: cfg, deny: deny, protected: protected}
+}
+
+// protectedVariants expands a path into the textual forms a command would
+// plausibly use to name it: the absolute path, and (when the path is under the
+// operator's home) the ~ and $HOME spellings.
+func protectedVariants(p string) []string {
+	if strings.TrimSpace(p) == "" {
+		return nil
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return nil
+	}
+	abs = filepath.Clean(abs)
+	// Refuse to protect a path so broad it would deny everything.
+	if abs == "/" || abs == "." {
+		return nil
+	}
+	out := []string{strings.ToLower(abs)}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if rel, err := filepath.Rel(home, abs); err == nil &&
+			rel != "." && !strings.HasPrefix(rel, "..") {
+			rel = filepath.ToSlash(rel)
+			out = append(out, strings.ToLower("~/"+rel), strings.ToLower("$home/"+rel))
+		}
+	}
+	return out
+}
+
+// ProtectedPaths returns the effective protected-path rules (for doctor).
+func (e *Engine) ProtectedPaths() []string { return append([]string(nil), e.protected...) }
+
+// containsPath reports whether s names the path p — as a path, not as a bare
+// substring. A plain strings.Contains would make the data dir "~/.gcrab" match
+// the workspace "~/.gcrab-workspace" and block ordinary work, so a hit only
+// counts when p ends at a real boundary: end of string, a "/" (naming something
+// inside it), or a shell delimiter. A following [A-Za-z0-9._-] means this is a
+// DIFFERENT path that merely starts with the same characters.
+func containsPath(s, p string) bool {
+	if p == "" {
+		return false
+	}
+	for i := 0; ; {
+		idx := strings.Index(s[i:], p)
+		if idx < 0 {
+			return false
+		}
+		end := i + idx + len(p)
+		if end >= len(s) {
+			return true
+		}
+		c := s[end]
+		if c == '/' {
+			return true
+		}
+		isPathChar := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'
+		if !isPathChar {
+			return true
+		}
+		i = i + idx + 1
+	}
 }
 
 // DenyRules returns the effective backstop (for `gcrab doctor` / policy test).
@@ -87,6 +175,13 @@ func (e *Engine) CheckExec(command string) (Decision, string, string) {
 	for _, bad := range e.deny {
 		if strings.Contains(lc, bad) {
 			return Deny, "blocked substring: " + bad, "blocked by policy (destructive-command backstop)"
+		}
+	}
+	// The data dir holds credentials, the audit log, and the memory that is
+	// re-injected into every prompt. exec has no business naming it.
+	for _, p := range e.protected {
+		if containsPath(lc, p) {
+			return Deny, "blocked protected path: " + p, "blocked by policy (protected path)"
 		}
 	}
 	if why := fetchesAndExecutes(lc); why != "" {
