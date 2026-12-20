@@ -153,6 +153,29 @@ Exactly four. Everything else belongs to MCP (arriving in v0.5).
 | `write_file` | Workspace-jailed write |
 | `remember` | Append a dated note to bounded `MEMORY.md` |
 
+## Embedding gcrab in your own program (v0, experimental)
+
+The `harness` package runs gcrab's loop inside another Go program, with your own tools, approval channel and model. The event log, its hash chain, the context budget and the spend caps all work as they do in the CLI.
+
+```go
+agent, err := harness.New(harness.Options{
+    DataDir:  "/var/lib/myapp/gcrab",
+    Provider: myProvider,                     // anything with Name() and Chat()
+    Tools:    harness.WorkspaceTools("/srv/ws"), // the complete allowlist
+    Gate:     myGate,                          // Allow, Deny or Ask, before every call
+    Approver: myApprover,                      // answers Ask; nil refuses every Ask
+})
+reply, err := agent.Handle(ctx, "session-1", "hello")
+status, err := harness.Verify("/var/lib/myapp/gcrab", "session-1")
+```
+
+- **The tool list is an allowlist.** The model can call only the tools you pass in. An empty list means no tools at all.
+- **`exec` is not exported.** A program that wants a shell writes and owns that tool itself.
+- **The gate fails closed.** An unknown decision counts as Deny, and Ask with no approver is refused. Every decision goes into the event log.
+- **Spend caps are on by default** ($5 a day, as in the CLI). Set `Limits` to change them, or `NoLimits` to turn them off.
+
+Names may change before v1.
+
 ## Roadmap
 
 - **v0.1 (this)** — kernel, event log, budget compiler, policy engine, CLI + Telegram, doctor, replay.

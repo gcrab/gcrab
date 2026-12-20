@@ -1,0 +1,315 @@
+// Package harness is gcrab's public embedding API (v0, experimental).
+//
+// It lets another Go program run gcrab's agent loop with its own tools,
+// approval channel and model, while keeping gcrab's guarantees: every step is
+// written to the hash-chained event log, the context budget is enforced on
+// every provider call, and the daily and per-session spend caps halt the loop.
+//
+// The tool set is an allowlist. The agent can call exactly the tools passed in
+// Options.Tools and nothing else; an empty list means the model gets no tools
+// at all. The built-in exec tool is deliberately not exported here: an embedder
+// that wants a shell has to write and own that tool itself.
+//
+// Before any tool runs, the optional Gate decides Allow, Deny or Ask. Ask goes
+// to the Approver, and with no Approver every Ask is refused. Both decisions
+// are recorded in the event log, so `gcrab replay` shows why a call ran or
+// didn't.
+//
+// The API is v0: names may still change before v1.
+package harness
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/gcrab/gcrab/internal/budget"
+	"github.com/gcrab/gcrab/internal/config"
+	"github.com/gcrab/gcrab/internal/eventlog"
+	"github.com/gcrab/gcrab/internal/kernel"
+	"github.com/gcrab/gcrab/internal/memory"
+	"github.com/gcrab/gcrab/internal/policy"
+	"github.com/gcrab/gcrab/internal/provider"
+	"github.com/gcrab/gcrab/internal/tools"
+)
+
+// Types shared with the model provider contract.
+type (
+	// Provider is the LLM contract: one Chat call returns one response.
+	Provider = provider.Provider
+	// Message is one conversational turn sent to the Provider.
+	Message = provider.Message
+	// ToolDef describes a tool to the model (name, description, JSON Schema).
+	ToolDef = provider.ToolDef
+	// ToolUse is a tool call the model asked for.
+	ToolUse = provider.ToolUse
+	// ToolOutcome is a tool result fed back to the model.
+	ToolOutcome = provider.ToolOutcome
+	// Response is one provider reply.
+	Response = provider.Response
+	// Approver asks a person, out of band, whether an action may go ahead.
+	// It must return true only on an explicit yes; model output can never
+	// satisfy it.
+	Approver = policy.Approver
+	// Limits are the spend caps. Any field of 0 means no cap on that axis.
+	Limits = budget.Limits
+)
+
+// Result is what a tool returns.
+type Result struct {
+	Content string
+	IsError bool
+	// Meta is written to the event log next to the result.
+	Meta map[string]any
+}
+
+// Tool is one capability the agent may use.
+type Tool interface {
+	Def() ToolDef
+	// Run executes one call. ap is the approver for this turn, which may be
+	// nil; a tool that needs a person's yes must refuse when it is.
+	Run(ctx context.Context, input map[string]any, ap Approver) Result
+}
+
+// Decision is a Gate's verdict on one tool call.
+type Decision string
+
+const (
+	Allow Decision = "allow"
+	Deny  Decision = "deny"
+	Ask   Decision = "ask" // run only if the Approver says yes
+)
+
+// Gate is consulted before every tool call. reason is logged with the
+// decision. An unknown Decision is treated as Deny.
+type Gate func(tool string, input map[string]any) (d Decision, reason string)
+
+// Options configure an Agent. DataDir and Provider are required; every other
+// field has gcrab's default.
+type Options struct {
+	// DataDir holds the event logs, memory and the spend ledger.
+	DataDir  string
+	Provider Provider
+	// Model names the model for pricing the spend caps. Unknown models are
+	// capped by tokens only unless Limits carries prices.
+	Model string
+
+	// Tools is the complete allowlist. Nothing outside it exists for the model.
+	Tools []Tool
+	// Gate is checked before every tool call. nil allows every listed tool.
+	Gate Gate
+	// Approver answers Ask decisions for Handle. nil refuses every Ask.
+	Approver Approver
+
+	SystemPrompt        string
+	ContextBudgetTokens int
+	MaxOutputTokens     int
+	MaxToolTurns        int
+	MemoryMaxBytes      int
+	// MemoryNamespace shares one memory across sessions. Empty gives each
+	// session its own.
+	MemoryNamespace string
+
+	// Limits are the spend caps. The zero value uses gcrab's default brake
+	// ($5 a day); set NoLimits to run with no caps.
+	Limits   Limits
+	NoLimits bool
+}
+
+// Agent runs gcrab's loop for an embedding program. Safe for concurrent use;
+// turns in the same session run one at a time.
+type Agent struct {
+	k        *kernel.Kernel
+	approver Approver
+	dataDir  string
+}
+
+// New builds an Agent. It fails on a missing DataDir or Provider, and on a
+// tool with no name or a name used twice.
+func New(opts Options) (*Agent, error) {
+	if strings.TrimSpace(opts.DataDir) == "" {
+		return nil, errors.New("harness: DataDir is required")
+	}
+	if opts.Provider == nil {
+		return nil, errors.New("harness: Provider is required")
+	}
+	def := config.Default()
+	agentCfg := def.Agent
+	agentCfg.MemoryNamespace = opts.MemoryNamespace
+	if opts.SystemPrompt != "" {
+		agentCfg.SystemPrompt = opts.SystemPrompt
+	}
+	if opts.ContextBudgetTokens > 0 {
+		agentCfg.ContextBudgetTokens = opts.ContextBudgetTokens
+	}
+	if opts.MaxOutputTokens > 0 {
+		agentCfg.MaxOutputTokens = opts.MaxOutputTokens
+	}
+	if opts.MaxToolTurns > 0 {
+		agentCfg.MaxToolTurns = opts.MaxToolTurns
+	}
+	if opts.MemoryMaxBytes > 0 {
+		agentCfg.MemoryMaxBytes = opts.MemoryMaxBytes
+	}
+	cfg := config.Config{DataDir: opts.DataDir, Agent: agentCfg}
+
+	mem := memory.New(opts.DataDir, agentCfg.MemoryMaxBytes)
+	set, err := newToolSet(opts.Tools, opts.Gate, mem, agentCfg.MemoryMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	lim := opts.Limits
+	if lim == (Limits{}) && !opts.NoLimits {
+		lim = Limits{DailyUSD: def.Limits.DailyUSD}
+	}
+	if opts.NoLimits {
+		lim = Limits{}
+	}
+	ledger := budget.New(opts.DataDir, opts.Model, lim)
+
+	return &Agent{
+		k:        kernel.New(cfg, opts.Provider, set, mem, ledger),
+		approver: opts.Approver,
+		dataDir:  opts.DataDir,
+	}, nil
+}
+
+// Handle runs one user message through the loop and returns the reply.
+func (a *Agent) Handle(ctx context.Context, session, userText string) (string, error) {
+	return a.HandleWithApprover(ctx, session, userText, a.approver)
+}
+
+// HandleWithApprover is Handle with an approver bound to this one turn, so a
+// program serving several people can route each approval to the right one.
+// A nil ap refuses every Ask.
+func (a *Agent) HandleWithApprover(ctx context.Context, session, userText string, ap Approver) (string, error) {
+	if ap == nil {
+		ap = refuseAll{}
+	}
+	return a.k.HandleWithApprover(ctx, session, userText, ap)
+}
+
+// DataDir returns the directory the agent writes to.
+func (a *Agent) DataDir() string { return a.dataDir }
+
+// ChainStatus reports whether a session's event log is intact.
+type ChainStatus struct {
+	Records int // parseable records in the log
+	Chained int // records carrying a link to the one before
+	// BrokenAt is the sequence number of the first broken link; 0 means the
+	// chain is intact.
+	BrokenAt uint64
+	Detail   string // why the chain broke, when it did
+}
+
+// Intact reports whether the hash chain verified end to end.
+func (c ChainStatus) Intact() bool { return c.BrokenAt == 0 }
+
+// Verify checks the hash chain of one session's event log.
+func Verify(dataDir, session string) (ChainStatus, error) {
+	st, err := eventlog.VerifyChain(dataDir, session)
+	if err != nil {
+		return ChainStatus{}, err
+	}
+	return ChainStatus{Records: st.Records, Chained: st.Chained, BrokenAt: st.BrokenAt, Detail: st.Detail}, nil
+}
+
+// Replay renders one session's event log as readable text.
+func Replay(dataDir, session string) (string, error) {
+	evs, err := eventlog.Read(dataDir, session)
+	if err != nil {
+		return "", err
+	}
+	return eventlog.FormatReplay(evs), nil
+}
+
+// refuseAll is the approver used when none is given: every Ask is a no.
+type refuseAll struct{}
+
+func (refuseAll) Approve(string, string) bool { return false }
+
+// toolSet adapts the allowlist to the kernel's ToolRunner.
+type toolSet struct {
+	order []string
+	tools map[string]Tool
+	gate  Gate
+}
+
+func newToolSet(list []Tool, gate Gate, mem *memory.Store, memMax int) (*toolSet, error) {
+	s := &toolSet{tools: map[string]Tool{}, gate: gate}
+	for i, t := range list {
+		if t == nil {
+			return nil, fmt.Errorf("harness: tool %d is nil", i)
+		}
+		name := t.Def().Name
+		if strings.TrimSpace(name) == "" {
+			return nil, fmt.Errorf("harness: tool %d has no name", i)
+		}
+		if _, dup := s.tools[name]; dup {
+			return nil, fmt.Errorf("harness: tool %q is listed twice", name)
+		}
+		if b, ok := t.(*builtin); ok {
+			b.bind(mem, memMax)
+		}
+		s.order = append(s.order, name)
+		s.tools[name] = t
+	}
+	return s, nil
+}
+
+func (s *toolSet) Defs() []provider.ToolDef {
+	defs := make([]provider.ToolDef, 0, len(s.order))
+	for _, n := range s.order {
+		defs = append(defs, s.tools[n].Def())
+	}
+	return defs
+}
+
+func (s *toolSet) RunWith(ctx context.Context, name string, input map[string]any, ap policy.Approver, memNS string) tools.Result {
+	t, ok := s.tools[name]
+	if !ok {
+		return tools.Result{Content: "unknown tool: " + name, IsError: true,
+			Meta: map[string]any{"decision": string(Deny), "reason": "not in the allowlist"}}
+	}
+	var gateMeta map[string]any
+	if s.gate != nil {
+		d, reason := s.gate(name, input)
+		switch d {
+		case Allow:
+			gateMeta = map[string]any{"decision": string(Allow), "reason": reason}
+		case Ask:
+			if ap == nil || !ap.Approve(name, reason) {
+				return tools.Result{Content: name + ": not approved", IsError: true,
+					Meta: map[string]any{"decision": "ask_refused", "reason": reason}}
+			}
+			gateMeta = map[string]any{"decision": "ask_approved", "reason": reason}
+		default: // Deny, or anything unrecognised: fail closed
+			return tools.Result{Content: name + ": denied by policy", IsError: true,
+				Meta: map[string]any{"decision": string(Deny), "reason": reason}}
+		}
+	}
+	res := t.Run(withMemNS(ctx, memNS), input, ap)
+	out := tools.Result{Content: res.Content, IsError: res.IsError, Meta: res.Meta}
+	if gateMeta != nil {
+		if out.Meta == nil {
+			out.Meta = map[string]any{}
+		}
+		for k, v := range gateMeta {
+			out.Meta[k] = v
+		}
+	}
+	return out
+}
+
+type memNSKey struct{}
+
+func withMemNS(ctx context.Context, ns string) context.Context {
+	return context.WithValue(ctx, memNSKey{}, ns)
+}
+
+func memNSFrom(ctx context.Context) string {
+	ns, _ := ctx.Value(memNSKey{}).(string)
+	return ns
+}
