@@ -39,6 +39,8 @@ func New(dataDir string, maxBytes int) *Store {
 	// One-time migration: a pre-namespacing single MEMORY.md becomes the
 	// "default" namespace so upgraders don't lose their notes.
 	legacy := filepath.Join(dataDir, "MEMORY.md")
+	// #nosec G304 -- fixed file name inside the operator's own data dir, not
+	// a path from the model or a channel.
 	if b, err := os.ReadFile(legacy); err == nil {
 		target := s.pathFor(DefaultNamespace)
 		if _, err := os.Stat(target); os.IsNotExist(err) {
