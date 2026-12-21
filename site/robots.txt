@@ -1,0 +1,13 @@
+# gcrab.com robots.txt
+# Every search engine and AI crawler is welcome to read the site, including
+# training crawlers (GPTBot, ClaudeBot, Google-Extended, Applebot-Extended,
+# CCBot): an open-source tool benefits from assistants knowing about it.
+# Binaries are kept out of crawls so download counts stay meaningful;
+# the checksum file stays readable so agents can verify a download.
+
+User-agent: *
+Allow: /
+Allow: /dl/SHA256SUMS
+Disallow: /dl/
+
+Sitemap: https://gcrab.com/sitemap.xml

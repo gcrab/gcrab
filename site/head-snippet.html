@@ -1,0 +1,47 @@
+<!-- Paste inside <head> of https://gcrab.com/ (index.html). Keep the existing
+     <title> and meta description: they are already good. Update
+     softwareVersion and downloadUrl on every release. -->
+<link rel="canonical" href="https://gcrab.com/">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/plain" href="/llms.txt" title="llms.txt">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="gcrab">
+<meta property="og:url" content="https://gcrab.com/">
+<meta property="og:title" content="gcrab: a small, safe, replayable self-hosted AI agent">
+<meta property="og:description" content="One static Go binary with a policy engine it can't switch off, out-of-band approvals, a fail-closed spend cap and a tamper-evident event log. Telegram or terminal; Anthropic or local models. MIT.">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="gcrab: a small, safe, replayable self-hosted AI agent">
+<meta name="twitter:description" content="One static Go binary with a policy engine it can't switch off, out-of-band approvals, a fail-closed spend cap and a tamper-evident event log. MIT.">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://gcrab.com/#app",
+      "name": "gcrab",
+      "description": "A small, safe, replayable self-hosted AI agent: one static Go binary with a policy-gated exec tool, out-of-band operator approvals, a hard context budget, a fail-closed daily spend cap and an append-only, hash-chained event log. Talks over Telegram or the terminal; works with Anthropic's API or OpenAI-compatible local model servers.",
+      "url": "https://gcrab.com/",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Linux, macOS, Windows",
+      "softwareVersion": "0.2.0",
+      "license": "https://opensource.org/licenses/MIT",
+      "isAccessibleForFree": true,
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+      "downloadUrl": "https://github.com/gcrab/gcrab/releases/tag/v0.2.0",
+      "sameAs": ["https://github.com/gcrab/gcrab"]
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://gcrab.com/#source",
+      "name": "gcrab source code",
+      "codeRepository": "https://github.com/gcrab/gcrab",
+      "programmingLanguage": "Go",
+      "license": "https://opensource.org/licenses/MIT",
+      "targetProduct": { "@id": "https://gcrab.com/#app" }
+    }
+  ]
+}
+</script>
