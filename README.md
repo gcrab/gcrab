@@ -10,7 +10,11 @@
 [![go report](https://goreportcard.com/badge/github.com/gcrab/gcrab)](https://goreportcard.com/report/github.com/gcrab/gcrab)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Single static Go binary. Zero dependencies. Runs on a 512MB VPS. Talks to you on Telegram or the terminal. Every action it takes is written to a linear, replayable event log you can read.
+gcrab is an open-source (MIT), self-hosted AI agent written in Go. It runs shell commands and edits files for you through a language model (Anthropic's API or a local model via any OpenAI-compatible server such as Ollama, llama.cpp, vLLM or LM Studio), and it talks to you on Telegram or in the terminal.
+
+Single static Go binary. Zero dependencies. Runs on a 512MB VPS. Every action it takes is written to a linear, replayable, tamper-evident event log you can read.
+
+Website: [gcrab.com](https://gcrab.com) · Releases: [GitHub releases](https://github.com/gcrab/gcrab/releases) · For AI assistants: [`llms.txt`](llms.txt)
 
 gcrab exists because the big self-hosted agents got heavy: multi-hundred-MB installs, 15–20K tokens injected per request, silent context compaction, approval prompts a model can talk its way past, and channel daemons that drop or misroute messages. gcrab is the opposite bet — a narrow-waist kernel that does less, predictably.
 
@@ -35,6 +39,17 @@ gcrab exists because the big self-hosted agents got heavy: multi-hundred-MB inst
 6. **Plaintext, bounded memory — isolated per conversation.** Human-editable markdown with a byte cap, written atomically, one file per namespace under `<data_dir>/memory/` so two projects can't cross-contaminate. No database, no embeddings. Put it in a git repo if you want versioned memory.
 7. **Workspace jail.** File tools cannot touch anything outside the workspace directory: paths are lexically contained, **no path component may be a symlink**, and opens use `O_NOFOLLOW`. The workspace is required to live outside the data directory, so even a jail failure cannot reach `config.json` or the event log.
 8. **exec is constrained — and honestly labelled.** Commands run with a minimal environment (never gcrab's own API keys), in their own process group so the timeout kills the whole tree, with output bounded as it streams. The policy engine also refuses any command that *names the data directory*, so exec cannot read `config.json` or rewrite the memory that is re-injected into every prompt. This is defense-in-depth, **not** an OS sandbox: gcrab does not yet confine exec with Landlock/seccomp, and does not claim to.
+
+## Install
+
+Prebuilt binaries for Linux (amd64, arm64), macOS (Apple silicon) and Windows (amd64) are attached to every [GitHub release](https://github.com/gcrab/gcrab/releases), with a `SHA256SUMS` file. Download the binary for your platform and `SHA256SUMS`, then check it before running it:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS   # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
+mkdir -p ~/.local/bin && chmod +x gcrab-linux-amd64 && mv gcrab-linux-amd64 ~/.local/bin/gcrab
+```
+
+The macOS and Windows binaries are not code-signed, so Gatekeeper and SmartScreen will warn on first run. [gcrab.com](https://gcrab.com/#install) also serves an install script that downloads to disk, verifies the checksum, and refuses to install if verification fails. Or build from source, as in the Quickstart below.
 
 ## Quickstart
 
@@ -104,6 +119,8 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
 | `gcrab sessions` | List sessions |
 | `gcrab budget` | Show today's spend and the configured caps |
 | `gcrab verify [session]` | Re-hash the event log and report any tampering (exit 1 if broken) |
+| `gcrab migrate <dir>` | Import an OpenClaw or Hermes install (provider, model, system prompt, allowlists, memory) and report what did and didn't map. Secrets are never copied into `config.json`. `--dry-run`, `--from auto\|openclaw\|hermes` |
+| `gcrab version` | Print the version |
 
 ## Configuration reference
 
@@ -142,7 +159,7 @@ The spend cap is **fail-closed**: a call whose estimated cost would push the day
 
 Environment overrides: `GCRAB_CONFIG`, `GCRAB_ANTHROPIC_API_KEY` (or `ANTHROPIC_API_KEY`), `GCRAB_TELEGRAM_BOT_TOKEN`, `GCRAB_PROVIDER`.
 
-## Tools (v0.1)
+## Tools
 
 Exactly four. Everything else belongs to MCP (arriving in v0.5).
 
@@ -155,13 +172,29 @@ Exactly four. Everything else belongs to MCP (arriving in v0.5).
 
 ## Roadmap
 
-- **v0.1 (this)** — kernel, event log, budget compiler, policy engine, CLI + Telegram, doctor, replay.
-- **v0.5** — MCP client, WhatsApp + Discord (hardened reconnect), cron with token-frugal heartbeats, injection-aware provenance tags on tool output, deterministic session-isolated compaction, `gcrab migrate` (import OpenClaw config/memory).
-- **v1.0** — LTS branch, upgrade tests, reproducible builds, published threat model, prompt-injection robustness benchmark.
+- **Shipped (v0.1 to v0.2.0)** — kernel, event log with `gcrab verify` hash chain, context budget compiler, fail-closed spend cap ($5/day default), policy engine, CLI + Telegram, crash-safe Telegram inbound spool, per-conversation memory, local-model tool-call shim, `gcrab migrate` (OpenClaw and Hermes), versioned config schema with a downgrade path, doctor, replay.
+- **v0.5 (planned)** — MCP client, WhatsApp + Discord (hardened reconnect), cron with token-frugal heartbeats, injection-aware provenance tags on tool output, deterministic session-isolated compaction.
+- **v1.0 (planned)** — LTS branch, upgrade tests, reproducible builds, published threat model, prompt-injection robustness benchmark.
 
 ## What gcrab deliberately does not do
 
 No plugin marketplace. No 20-channel matrix. No browser automation in core. No self-modifying "skills." No hidden background summarization. Boring is the feature.
+
+## FAQ
+
+**What is gcrab?** A small self-hosted AI agent: one Go binary that gives a language model four tools (`exec`, `read_file`, `write_file`, `remember`) behind a policy engine, a hard context budget, a spend cap, and an append-only event log.
+
+**Which models does it work with?** Anthropic's API (`provider: "anthropic"`) or any OpenAI-compatible endpoint (`provider: "openai-compat"`), which covers Ollama, llama.cpp, vLLM and LM Studio. The 8K default context budget is sized for an 8B local model on CPU.
+
+**Is `exec` sandboxed?** No. Commands are policy-checked in every mode, run with a minimal environment and a timeout, and cannot name the data directory, but gcrab does not yet confine them with Landlock or seccomp. [`SECURITY.md`](SECURITY.md) lists what is and isn't defended.
+
+**Can I move from OpenClaw or Hermes?** `gcrab migrate <dir> --dry-run` shows what would be imported (provider, model, system prompt, allowlists, memory) and what wouldn't; drop `--dry-run` to write it. API keys are reported as environment-variable steps, never copied.
+
+**Does it support MCP or plugins?** Not yet. An MCP client is planned for v0.5. There is no plugin marketplace, by design.
+
+**What does it cost?** gcrab is free (MIT). You pay your model provider, and the spend cap (`limits.daily_usd`, $5 by default) stops gcrab before the call that would cross it.
+
+**How do I report a bug or suggest a feature?** Bugs go in [Issues](https://github.com/gcrab/gcrab/issues), ideas and questions in [Discussions](https://github.com/gcrab/gcrab/discussions), and security problems through [private vulnerability reporting](https://github.com/gcrab/gcrab/security/advisories/new). See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## License
 
