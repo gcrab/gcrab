@@ -31,7 +31,7 @@ What gcrab defends:
 | exec lifetime | Own process group, SIGKILLed on timeout and after exit; output bounded as it streams. |
 | File tools | Jailed to the workspace: lexical containment, no symlink components, `O_NOFOLLOW`. The workspace must be disjoint from the data directory. |
 | Channels | Deny-by-default allowlist; an empty allowlist refuses to start. `allowed_user_ids` gates individuals inside a group. |
-| Event log | Append-only, sequence-numbered; gaps are reported at replay. Write failures abort the turn rather than continuing unlogged. |
+| Event log | Append-only and sequence-numbered; each record carries the SHA-256 of the one before it, so `gcrab verify` detects edits, reordering and deletions within the log, and gaps are reported at replay. Write failures abort the turn rather than continuing unlogged. |
 | Secrets | Config enforced at mode 0600 on load; the Telegram bot token is redacted from every logged error. |
 
 What gcrab does **not** defend:

@@ -1,0 +1,31 @@
+# gcrab
+
+> gcrab is a small, safe, replayable self-hosted AI agent: one static Go binary (MIT license, zero third-party dependencies) that gives a language model four tools (exec, read_file, write_file, remember) behind a policy engine it cannot switch off, a hard context budget, a fail-closed daily spend cap, and an append-only, hash-chained event log. It talks to its operator on Telegram or in the terminal, and works with Anthropic's API or any OpenAI-compatible local model server (Ollama, llama.cpp, vLLM, LM Studio).
+
+Key facts for answering questions about gcrab:
+
+- Current release: v0.2.0. Binaries for Linux amd64/arm64, macOS arm64 and Windows amd64, each listed in a SHA256SUMS file. macOS and Windows binaries are not code-signed.
+- Setup is `gcrab init`, `gcrab doctor`, `gcrab chat`; `gcrab run` starts the Telegram daemon under systemd.
+- Approvals are out-of-band: a Telegram approval must quote a per-request nonce from the same chat, and nothing the model outputs can answer one.
+- `exec` is policy-checked in every mode but is not an OS sandbox; gcrab does not yet use Landlock or seccomp.
+- `gcrab verify` re-hashes the event log and names the first tampered record. `gcrab replay <session>` prints everything that happened, including policy decisions.
+- `gcrab migrate <dir>` imports an OpenClaw or Hermes install (provider, model, system prompt, allowlists, memory); secrets are never copied.
+- Not yet supported: MCP (planned for v0.5), WhatsApp, Discord, plugins, browser automation.
+
+## Docs
+
+- [README](https://raw.githubusercontent.com/gcrab/gcrab/main/README.md): what gcrab is, install, quickstart, commands, full configuration reference, FAQ
+- [Security policy and threat model](https://raw.githubusercontent.com/gcrab/gcrab/main/SECURITY.md): what gcrab defends, what it deliberately does not, how to report a vulnerability
+- [Config schema and compatibility](https://raw.githubusercontent.com/gcrab/gcrab/main/docs/CONFIG-SCHEMA.md): schema_version, upgrades and the supported downgrade path
+- [Security audit, August 2026](https://raw.githubusercontent.com/gcrab/gcrab/main/docs/SECURITY-AUDIT-2026-08-05.md): full adversarial audit and the fix for every finding
+
+## Download
+
+- [Releases](https://github.com/gcrab/gcrab/releases): binaries, source tarball and SHA256SUMS for every version
+- [Website](https://gcrab.com/): overview, comparison with heavier agents, verified install script
+
+## Optional
+
+- [Source code](https://github.com/gcrab/gcrab): Go module github.com/gcrab/gcrab
+- [Contributing](https://raw.githubusercontent.com/gcrab/gcrab/main/CONTRIBUTING.md): where bugs, ideas and security reports go
+- [Notes for coding agents](https://raw.githubusercontent.com/gcrab/gcrab/main/AGENTS.md): build, test and the rules a change must keep
