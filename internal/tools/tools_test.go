@@ -99,8 +99,8 @@ func TestRememberAllowedByDefault(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("default must stay permissive for existing configs: %q", res.Content)
 	}
-	if !strings.Contains(mem.Read("ns"), "kept") {
-		t.Errorf("note was not written: %q", mem.Read("ns"))
+	if got, _ := mem.Recall("ns", "kept", 4096); !strings.Contains(got, "kept") {
+		t.Errorf("note was not written: %q", got)
 	}
 }
 
@@ -113,8 +113,8 @@ func TestRememberDeniedByPolicy(t *testing.T) {
 	if got := res.Meta["decision"]; got != "deny" {
 		t.Errorf("decision = %v, want deny", got)
 	}
-	if mem.Read("ns") != "" {
-		t.Errorf("nothing may be written on deny, got %q", mem.Read("ns"))
+	if got, _ := mem.Recall("ns", "blocked", 4096); got != "" {
+		t.Errorf("nothing may be written on deny, got %q", got)
 	}
 }
 
@@ -132,8 +132,8 @@ func TestRememberAskRequiresApproval(t *testing.T) {
 	if len(ap.saw) != 1 || ap.saw[0] != "needs a yes" {
 		t.Errorf("approver was shown %q, want the note itself", ap.saw)
 	}
-	if !strings.Contains(mem.Read("ns"), "needs a yes") {
-		t.Errorf("note was not written: %q", mem.Read("ns"))
+	if got, _ := mem.Recall("ns", "needs a yes", 4096); !strings.Contains(got, "needs a yes") {
+		t.Errorf("note was not written: %q", got)
 	}
 }
 
@@ -146,8 +146,8 @@ func TestRememberAskRefusedWritesNothing(t *testing.T) {
 	if got := res.Meta["decision"]; got != "denied_by_operator" {
 		t.Errorf("decision = %v, want denied_by_operator", got)
 	}
-	if mem.Read("ns") != "" {
-		t.Errorf("nothing may be written when the operator says no, got %q", mem.Read("ns"))
+	if got, _ := mem.Recall("ns", "refused", 4096); got != "" {
+		t.Errorf("nothing may be written when the operator says no, got %q", got)
 	}
 }
 
@@ -161,7 +161,7 @@ func TestRememberAskWithoutApproverFailsClosed(t *testing.T) {
 	if got := res.Meta["decision"]; got != "denied_no_approver" {
 		t.Errorf("decision = %v, want denied_no_approver", got)
 	}
-	if mem.Read("ns") != "" {
-		t.Errorf("nothing may be written, got %q", mem.Read("ns"))
+	if got, _ := mem.Recall("ns", "no channel", 4096); got != "" {
+		t.Errorf("nothing may be written, got %q", got)
 	}
 }

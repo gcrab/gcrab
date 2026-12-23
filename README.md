@@ -36,7 +36,7 @@ gcrab exists because the big self-hosted agents got heavy: multi-hundred-MB inst
 3. **Policy outside the tools.** Exec goes through the policy engine every time, in every mode, on every backend. The deny backstop is the union of gcrab's built-in rules and yours: config is **additive and cannot shrink it**, so "cannot be disabled" is true by construction. It covers destructive commands and all three remote-code-execution shapes — `curl … | sh`, download-then-run, and `eval "$(curl …)"` — for shells *and* interpreters (python, perl, node, …).
 4. **Out-of-band approvals.** Approval is a question to the *operator*. On Telegram it is bound to the requesting chat and correlated by a **per-request nonce** you must quote back, so a stale answer, a concurrent request, or a different chat cannot satisfy it. On the terminal, buffered input is discarded before the prompt is drawn, so pasted text cannot pre-answer it. Nothing the model outputs reaches this path.
 5. **Deny-by-default channels.** An empty Telegram allowlist means the bot refuses to start — not that it's open to the world. A **group** chat additionally requires `allowed_user_ids`: without it gcrab refuses the group outright, because allowlisting a group ID would otherwise make every member an operator *and* an approver. A private chat needs no sender list — the chat ID is one human.
-6. **Plaintext, bounded memory — isolated per conversation.** Human-editable markdown with a byte cap, written atomically, one file per namespace under `<data_dir>/memory/` so two projects can't cross-contaminate. No database, no embeddings. Put it in a git repo if you want versioned memory.
+6. **Plaintext memory with local search — isolated per conversation.** Human-editable markdown, written atomically, one file per note under `<data_dir>/memory/<namespace>/` so two projects can't cross-contaminate. The corpus is unbounded; the budget applies to *retrieval*, so each turn injects only the notes relevant to what was actually said, chosen by a BM25 search in the standard library. No database, no embeddings, no index service — the whole corpus stays greppable. Which notes entered a prompt is recorded in the event log. Symlinks in a memory directory are never read, and a turn searches at most the newest 5,000 notes (`gcrab doctor` warns past that). Put it in a git repo if you want versioned memory.
 7. **Workspace jail.** File tools cannot touch anything outside the workspace directory: paths are lexically contained, **no path component may be a symlink**, and opens use `O_NOFOLLOW`. The workspace is required to live outside the data directory, so even a jail failure cannot reach `config.json` or the event log.
 8. **exec is constrained — and honestly labelled.** Commands run with a minimal environment (never gcrab's own API keys), in their own process group so the timeout kills the whole tree, with output bounded as it streams. The policy engine also refuses any command that *names the data directory*, so exec cannot read `config.json` or rewrite the memory that is re-injected into every prompt. This is defense-in-depth, **not** an OS sandbox: gcrab does not yet confine exec with Landlock/seccomp, and does not claim to.
 
@@ -134,7 +134,7 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
     "context_budget_tokens": 8000,      // HARD ceiling on assembled prompt
     "max_output_tokens": 1024,
     "max_tool_turns": 8,                // runaway guard
-    "memory_max_bytes": 4096,           // must fit a quarter of the budget
+    "memory_max_bytes": 4096,           // per-turn RECALL budget; must fit a quarter of the budget
     "workspace_dir": "~/.gcrab-workspace"  // MUST be outside data_dir
   },
   "telegram": { "enabled": false, "bot_token": "", "allowed_chat_ids": [], "allowed_user_ids": [] },
@@ -168,7 +168,7 @@ Exactly four. Everything else belongs to MCP (arriving in v0.5).
 | `exec` | Shell command; policy-checked every time; 8KB output cap; timeout kill |
 | `read_file` | Workspace-jailed read |
 | `write_file` | Workspace-jailed write |
-| `remember` | Append a dated note to bounded `MEMORY.md` |
+| `remember` | Append a dated note as its own file under `memory/<namespace>/` |
 
 ## Roadmap
 

@@ -169,8 +169,19 @@ func Run() (string, bool) {
 	}
 	worstNS, worstTok := "", 0
 	for _, n := range nsList {
-		if tk := ctxbudget.EstimateTokens(mem.Read(n)); tk > worstTok {
+		// Recall with an empty query returns the most recent notes within the
+		// budget, which is the worst case a turn can actually inject.
+		recalled, _ := mem.Recall(n, "", cfg.Agent.MemoryMaxBytes)
+		if tk := ctxbudget.EstimateTokens(recalled); tk > worstTok {
 			worstNS, worstTok = n, tk
+		}
+	}
+	// One turn ranks a bounded number of notes. Past that, older notes are
+	// not considered at all, which the operator should hear from doctor rather
+	// than discover as an agent that has forgotten things.
+	for _, n := range nsList {
+		if total, considered := mem.NoteCount(n); total > considered {
+			add("memory notes", false, true, fmt.Sprintf("namespace %s holds %d notes; a turn searches only the newest %d — archive or merge old notes", n, total, considered))
 		}
 	}
 	sysT := ctxbudget.EstimateTokens(cfg.Agent.SystemPrompt)

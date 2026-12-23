@@ -65,9 +65,13 @@ Keep `exec_mode: "ask"` unless you have a sandbox around gcrab itself. Set
 `allowed_user_ids` if the bot is in any group chat.
 
 Consider `memory_mode: "ask"`. Memory is the model's only durable write
-channel: a note is re-injected into the system prompt of every later turn in
-its namespace, so a write made under a prompt injection outlives the content
-that caused it. The default is `"allow"`, which is what gcrab did before the
+channel: a note is re-injected into the system prompt of any later turn in its
+namespace whose text the note is relevant to, so a write made under a prompt
+injection outlives the content that caused it. Retrieval narrows *which* turns
+re-inject a given note; it does not bound how long one survives, and nothing is
+evicted to make room, so a planted note persists until a human deletes the
+file. Each turn's event log records which note files were injected
+(`memory_notes`), which is where to start when an agent behaves oddly. The default is `"allow"`, which is what gcrab did before the
 mode existed — an unattended bot with `memory_mode: "ask"` and nobody on the
 channel cannot remember anything at all, so raising it is a deliberate
 operator choice. If the agent reads untrusted input (fetched pages, files it
