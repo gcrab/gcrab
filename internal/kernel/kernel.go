@@ -92,7 +92,19 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		memNS = session
 	}
 	history := eventlog.History(events)
-	compiled := ctxbudget.Compile(k.cfg.Agent.SystemPrompt, k.mem.Read(memNS), history, k.cfg.Agent.ContextBudgetTokens)
+	// Memory is RETRIEVED against what was actually said, not injected whole.
+	// agent.memory_max_bytes is the per-turn recall budget: the corpus on disk
+	// is unbounded, and only the notes relevant to this message come in.
+	recalled, notesUsed := k.mem.Recall(memNS, userText, k.cfg.Agent.MemoryMaxBytes)
+	compiled := ctxbudget.Compile(k.cfg.Agent.SystemPrompt, recalled, history, k.cfg.Agent.ContextBudgetTokens)
+	// Which notes entered the prompt is logged. Retrieval that cannot be
+	// audited is worse than no retrieval: when an agent behaves oddly, the
+	// first question is what it was reading.
+	if len(notesUsed) > 0 {
+		_ = elog.Append(eventlog.ContextAssembled, "memory recalled", map[string]any{
+			"memory_notes": notesUsed, "memory_bytes": len(recalled), "memory_namespace": memNS,
+		})
+	}
 	if err := elog.Append(eventlog.ContextAssembled, "", map[string]any{
 		"tokens": compiled.TokensUsed, "budget": compiled.Budget, "dropped_turns": compiled.DroppedTurns,
 	}); err != nil {

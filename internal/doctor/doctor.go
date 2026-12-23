@@ -169,7 +169,10 @@ func Run() (string, bool) {
 	}
 	worstNS, worstTok := "", 0
 	for _, n := range nsList {
-		if tk := ctxbudget.EstimateTokens(mem.Read(n)); tk > worstTok {
+		// Recall with an empty query returns the most recent notes within the
+		// budget, which is the worst case a turn can actually inject.
+		recalled, _ := mem.Recall(n, "", cfg.Agent.MemoryMaxBytes)
+		if tk := ctxbudget.EstimateTokens(recalled); tk > worstTok {
 			worstNS, worstTok = n, tk
 		}
 	}
