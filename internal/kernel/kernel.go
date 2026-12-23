@@ -100,10 +100,15 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 	// Which notes entered the prompt is logged. Retrieval that cannot be
 	// audited is worse than no retrieval: when an agent behaves oddly, the
 	// first question is what it was reading.
+	//
+	// Like every other record, a failed write aborts the turn: the model must
+	// not be handed memory the log does not account for.
 	if len(notesUsed) > 0 {
-		_ = elog.Append(eventlog.ContextAssembled, "memory recalled", map[string]any{
+		if err := elog.Append(eventlog.ContextAssembled, "memory recalled", map[string]any{
 			"memory_notes": notesUsed, "memory_bytes": len(recalled), "memory_namespace": memNS,
-		})
+		}); err != nil {
+			return "", err
+		}
 	}
 	if err := elog.Append(eventlog.ContextAssembled, "", map[string]any{
 		"tokens": compiled.TokensUsed, "budget": compiled.Budget, "dropped_turns": compiled.DroppedTurns,

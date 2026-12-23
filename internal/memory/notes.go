@@ -1,10 +1,14 @@
 package memory
 
 import (
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -108,11 +112,20 @@ func (s *Store) AppendNote(ns, note string) (string, error) {
 	// land on the same name and the second would silently destroy the first.
 	// Memory that loses a note without saying so is the failure this whole
 	// change exists to remove, so take the next free name instead.
-	for i := 2; i < 1000; i++ {
+	free := false
+	for i := 1; i <= 1000; i++ {
+		if i > 1 {
+			path = filepath.Join(dir, strings.TrimSuffix(noteFileName(now, flat), ".md")+fmt.Sprintf("-%d.md", i))
+		}
 		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			free = true
 			break
 		}
-		path = filepath.Join(dir, strings.TrimSuffix(noteFileName(now, flat), ".md")+fmt.Sprintf("-%d.md", i))
+	}
+	// Out of names: fail rather than fall through and write over the last one
+	// tried. Losing the new note loudly beats losing an old one quietly.
+	if !free {
+		return "", fmt.Errorf("no free file name for this note in %s", dir)
 	}
 	body := fmt.Sprintf("<!-- %s -->\n%s\n", now.Format(time.RFC3339), flat)
 	if err := writeAtomic(path, body); err != nil {
@@ -121,30 +134,104 @@ func (s *Store) AppendNote(ns, note string) (string, error) {
 	return path, nil
 }
 
+// Bounds on what one turn reads. The corpus on disk is unbounded, but a turn
+// reads every note it ranks, so the read needs a ceiling of its own: without
+// one, a namespace with a very large number of notes (or one enormous file
+// dropped into the directory) makes every turn slower and larger without
+// limit.
+const (
+	// maxCorpusNotes is how many notes one Recall considers. When a namespace
+	// holds more, the newest by file name are kept.
+	maxCorpusNotes = 5000
+	// maxNoteRead is how much of one note file is read.
+	maxNoteRead = 256 * 1024
+)
+
+// errNotRegular is returned for a symlink, device, FIFO or directory.
+var errNotRegular = errors.New("not a regular file")
+
+// readRegular reads at most limit bytes of path, and only if path is a regular
+// file. A symlink is refused, not followed: whatever a note file points at
+// would otherwise be read into the system prompt on every turn it matched.
+func readRegular(path string, limit int64) ([]byte, os.FileInfo, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, nil, errNotRegular
+	}
+	// #nosec G304 -- sanitized namespace under the data dir
+	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		return nil, nil, err
+	}
+	return b, fi, nil
+}
+
+// isRealDir reports whether path is a directory and not a symlink to one.
+func isRealDir(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.IsDir()
+}
+
+// noteNames lists the note files of a namespace, oldest name first. Only
+// regular *.md files count: directories, symlinks and anything else are not
+// notes. total is how many there are before the corpus limit is applied.
+func (s *Store) noteNames(ns string) (names []string, total int, err error) {
+	dir := s.notesDir(ns)
+	// A namespace directory that is itself a symlink is not read: its notes
+	// would be whatever the link points at.
+	if fi, err := os.Lstat(dir); err != nil {
+		if os.IsNotExist(err) {
+			return nil, 0, nil
+		}
+		return nil, 0, err
+	} else if !fi.IsDir() {
+		return nil, 0, nil
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, e := range ents {
+		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	total = len(names)
+	if total > maxCorpusNotes {
+		names = names[total-maxCorpusNotes:] // ReadDir sorts by name; names lead with a timestamp
+	}
+	return names, total, nil
+}
+
+// NoteCount reports how many notes a namespace holds and how many of them one
+// Recall considers, so doctor can say when the corpus limit is in effect.
+func (s *Store) NoteCount(ns string) (total, considered int) {
+	names, total, _ := s.noteNames(ns)
+	return total, len(names)
+}
+
 // Notes lists a namespace's notes, newest first.
 func (s *Store) Notes(ns string) ([]Note, error) {
-	ents, err := os.ReadDir(s.notesDir(ns))
+	names, _, err := s.noteNames(ns)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
 	var out []Note
-	for _, e := range ents {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(s.notesDir(ns), e.Name())) // #nosec G304 -- sanitized namespace under the data dir
+	for _, name := range names {
+		b, info, err := readRegular(filepath.Join(s.notesDir(ns), name), maxNoteRead)
 		if err != nil {
 			continue
 		}
-		info, err := e.Info()
-		mod := time.Time{}
-		if err == nil {
-			mod = info.ModTime()
-		}
-		out = append(out, Note{Name: e.Name(), Body: string(b), Mod: mod, Size: len(b)})
+		out = append(out, Note{Name: name, Body: string(b), Mod: info.ModTime(), Size: len(b)})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].Mod.Equal(out[j].Mod) {
@@ -153,6 +240,148 @@ func (s *Store) Notes(ns string) ([]Note, error) {
 		return out[i].Name > out[j].Name
 	})
 	return out, nil
+}
+
+// --- seeding imported memory ---------------------------------------------
+
+// importMarker is the line `gcrab migrate` puts above each imported file.
+var importMarker = regexp.MustCompile(`(?m)^<!-- imported from (.+?) -->[ \t]*\r?$`)
+
+// importedPrefix starts the file name of every note written by SeedNotes.
+const importedPrefix = "imported-"
+
+// SeedNotes writes imported memory as note files, one or more per source file,
+// and returns how many it wrote.
+//
+// Seed puts everything in the single legacy file and cuts it to the byte cap,
+// which at the 4 KB default keeps the first few screens of a real memory set
+// and drops the rest. Notes have no corpus cap, so nothing is cut here: content
+// is split at the "<!-- imported from X -->" markers `gcrab migrate` writes,
+// and each source is split again at paragraph breaks into pieces small enough
+// that several fit in one turn's recall budget.
+//
+// It is safe to run again. File names are derived from the source name, and a
+// source's earlier pieces are removed before its new ones are written, so a
+// second import replaces the first instead of doubling it. Notes the agent
+// wrote itself are never touched.
+func (s *Store) SeedNotes(ns, content string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	dir := s.notesDir(ns)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return 0, err
+	}
+	if !isRealDir(dir) {
+		return 0, fmt.Errorf("%s is not a directory", dir)
+	}
+
+	piece := s.maxBytes / 2
+	if piece > 2048 {
+		piece = 2048
+	}
+	if piece < 256 {
+		piece = 256
+	}
+
+	written := 0
+	for _, src := range splitImported(content) {
+		sum := sha256.Sum256([]byte(src.name))
+		slug := slugify(src.name)
+		if len(slug) > 40 {
+			slug = strings.Trim(slug[:40], "-")
+		}
+		stem := fmt.Sprintf("%s%s-%x", importedPrefix, slug, sum[:4])
+
+		// Remove this source's earlier pieces: a file that shrank would
+		// otherwise leave its old tail behind as live memory.
+		if old, err := filepath.Glob(filepath.Join(dir, stem+"-*.md")); err == nil {
+			for _, p := range old {
+				_ = os.Remove(p)
+			}
+		}
+		parts := splitParagraphs(src.body, piece)
+		for i, part := range parts {
+			label := src.name
+			if len(parts) > 1 {
+				label = fmt.Sprintf("%s (part %d of %d)", src.name, i+1, len(parts))
+			}
+			body := fmt.Sprintf("<!-- imported from %s -->\n%s\n", label, part)
+			if err := writeAtomic(filepath.Join(dir, fmt.Sprintf("%s-%03d.md", stem, i+1)), body); err != nil {
+				return written, err
+			}
+			written++
+		}
+	}
+	return written, nil
+}
+
+type importedSource struct{ name, body string }
+
+// splitImported cuts migrate's concatenated memory at its source markers.
+// Text before the first marker, or content with no markers at all, becomes a
+// source named "memory".
+func splitImported(content string) []importedSource {
+	var out []importedSource
+	add := func(name, body string) {
+		if body = strings.TrimSpace(body); body != "" {
+			out = append(out, importedSource{name, body})
+		}
+	}
+	locs := importMarker.FindAllStringSubmatchIndex(content, -1)
+	if len(locs) == 0 {
+		add("memory", content)
+		return out
+	}
+	add("memory", content[:locs[0][0]])
+	for i, loc := range locs {
+		end := len(content)
+		if i+1 < len(locs) {
+			end = locs[i+1][0]
+		}
+		add(strings.TrimSpace(content[loc[2]:loc[3]]), content[loc[1]:end])
+	}
+	return out
+}
+
+// splitParagraphs packs text into pieces of at most limit bytes, breaking at
+// blank lines. A single paragraph longer than limit is cut on rune boundaries.
+func splitParagraphs(text string, limit int) []string {
+	var out []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, para := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n\n") {
+		para = strings.Trim(para, "\n")
+		if strings.TrimSpace(para) == "" {
+			continue
+		}
+		for len(para) > limit {
+			flush()
+			head := truncateRunes(para, limit)
+			if head == "" { // a limit smaller than one rune; cannot happen with limit >= 256
+				head = para
+			}
+			out = append(out, head)
+			para = para[len(head):]
+		}
+		if para == "" {
+			continue
+		}
+		if cur.Len() > 0 && cur.Len()+2+len(para) > limit {
+			flush()
+		}
+		if cur.Len() > 0 {
+			cur.WriteString("\n\n")
+		}
+		cur.WriteString(para)
+	}
+	flush()
+	return out
 }
 
 // Recall returns the notes most relevant to query, up to maxBytes, plus the
@@ -164,6 +393,11 @@ func (s *Store) Notes(ns string) ([]Note, error) {
 //
 // Legacy single-file memory (<data_dir>/memory/<ns>.md) is included as one
 // more candidate, so an install that has not been migrated keeps working.
+//
+// When the query matches at least one note, only matching notes are returned:
+// the budget is a ceiling, not a quota, and filling what is left of it with
+// notes that share no term with the message would put unrelated text in the
+// prompt on every turn. The recency fallback applies only when nothing matches.
 func (s *Store) Recall(ns, query string, maxBytes int) (string, []string) {
 	if maxBytes <= 0 {
 		maxBytes = s.maxBytes
@@ -321,14 +555,13 @@ func rank(notes []Note, query string) []Note {
 		out[i] = scored{n: n, score: score, idx: i}
 	}
 
-	any := false
+	matched := 0
 	for _, s := range out {
 		if s.score > 0 {
-			any = true
-			break
+			matched++
 		}
 	}
-	if !any {
+	if matched == 0 {
 		return notes
 	}
 
@@ -338,9 +571,10 @@ func rank(notes []Note, query string) []Note {
 		}
 		return out[i].idx < out[j].idx // stable: Notes() order, i.e. newest first
 	})
-	res := make([]Note, len(out))
-	for i, s := range out {
-		res[i] = s.n
+	// Sorted by score, so the matching notes are exactly the first `matched`.
+	res := make([]Note, matched)
+	for i := range res {
+		res[i] = out[i].n
 	}
 	return res
 }

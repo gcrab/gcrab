@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -81,25 +82,47 @@ func (s *Store) Path(ns string) string { return s.pathFor(ns) }
 func (s *Store) Read(ns string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, err := os.ReadFile(s.pathFor(ns)) // #nosec G304 -- sanitized namespace under the data dir
+	// A regular file only: a symlink at this path would be read into the
+	// prompt on every turn.
+	b, _, err := readRegular(s.pathFor(ns), maxLegacyRead)
 	if err != nil {
 		return ""
 	}
 	return string(b)
 }
 
-// Namespaces lists the memory files that exist (for doctor).
+// maxLegacyRead bounds the read of a legacy single-file memory. Append and
+// Seed keep that file under the byte cap; this only guards against one that
+// was put there by hand.
+const maxLegacyRead = 4 << 20
+
+// Namespaces lists the namespaces that hold memory (for doctor), sorted: both
+// legacy single files (<ns>.md) and note directories (<ns>/ with at least one
+// note). Listing only the files hid every namespace written since notes became
+// one file each, so doctor reported no memory pressure for them.
 func (s *Store) Namespaces() []string {
 	ents, err := os.ReadDir(s.dir)
 	if err != nil {
 		return nil
 	}
-	var out []string
+	seen := map[string]bool{}
 	for _, e := range ents {
-		if n, ok := strings.CutSuffix(e.Name(), ".md"); ok {
-			out = append(out, n)
+		switch {
+		case e.Type().IsRegular():
+			if n, ok := strings.CutSuffix(e.Name(), ".md"); ok && n != "" {
+				seen[n] = true
+			}
+		case e.IsDir():
+			if total, _ := s.NoteCount(e.Name()); total > 0 {
+				seen[e.Name()] = true
+			}
 		}
 	}
+	out := make([]string, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Strings(out)
 	return out
 }
 
