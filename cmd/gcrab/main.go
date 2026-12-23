@@ -20,8 +20,10 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/gcrab/gcrab/internal/budget"
 	"github.com/gcrab/gcrab/internal/channel"
@@ -294,12 +296,14 @@ func cmdSessions() {
 
 // cmdMigrate imports an OpenClaw or Hermes install into gcrab's config + memory.
 // It writes a fresh config from gcrab's safe defaults (never merging into an
-// existing one), refuses to clobber an existing config.json without --force, and
-// prints a full mapped/skipped/secrets report so the operator can trust it.
+// existing one), refuses to clobber an existing config.json without --force
+// (and backs up the config and memory it replaces when forced), and prints a
+// full mapped/skipped/secrets report so the operator can trust it.
 func cmdMigrate() {
 	args := os.Args[2:]
 	from := migrate.Auto
 	dryRun, force := false, false
+	history, includeResets := false, false
 	var srcDir string
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -324,6 +328,10 @@ func cmdMigrate() {
 			dryRun = true
 		case "--force":
 			force = true
+		case "--history":
+			history = true
+		case "--include-reset-archives":
+			includeResets = true
 		default:
 			if strings.HasPrefix(args[i], "-") {
 				fmt.Fprintln(os.Stderr, "migrate: unknown flag", args[i])
@@ -333,7 +341,12 @@ func cmdMigrate() {
 		}
 	}
 	if srcDir == "" {
-		fmt.Fprintln(os.Stderr, "usage: gcrab migrate <dir> [--from auto|openclaw|hermes] [--dry-run] [--force]")
+		fmt.Fprintln(os.Stderr, "usage: gcrab migrate <dir> [--from auto|openclaw|hermes] [--dry-run] [--force] [--history [--include-reset-archives]]")
+		os.Exit(2)
+	}
+	// A flag that silently does nothing reads as "done". Say so instead.
+	if includeResets && !history {
+		fmt.Fprintln(os.Stderr, "migrate: --include-reset-archives only applies with --history")
 		os.Exit(2)
 	}
 
@@ -356,32 +369,185 @@ func cmdMigrate() {
 		os.Exit(1)
 	}
 
+	// An existing config is never overwritten without --force. With --history
+	// and no --force, the config and memory are left exactly as they are and
+	// only history is imported, into the data directory the EXISTING config
+	// names: taking history later must not cost the operator their memory.
+	cfgPath := config.Path()
+	_, statErr := os.Stat(cfgPath)
+	cfgExists := statErr == nil
+	historyOnly := cfgExists && !force && history
+	dataDir := cfg.DataDir
+	if historyOnly {
+		existing, err := config.Load()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "\nmigrate: reading the existing config:", err)
+			os.Exit(1)
+		}
+		dataDir = existing.DataDir
+	}
+
 	if dryRun {
+		if history {
+			hrep, err := migrate.ImportHistory(srcDir, dataDir, migrate.HistoryOptions{
+				IncludeResetArchives: includeResets, DryRun: true,
+			})
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "migrate: reading history:", err)
+				os.Exit(1)
+			}
+			printHistoryReport(hrep, true)
+		}
 		fmt.Println("\n--dry-run: nothing written. Re-run without --dry-run to apply.")
 		return
 	}
 
-	// Refuse to overwrite an existing config unless forced.
-	cfgPath := config.Path()
-	if _, err := os.Stat(cfgPath); err == nil && !force {
-		fmt.Fprintf(os.Stderr, "\nmigrate: %s already exists — re-run with --force to overwrite (a backup is NOT made).\n", cfgPath)
+	failed := false
+	switch {
+	case historyOnly:
+		fmt.Printf("\n%s already exists — config and memory left untouched; importing history only (pass --force to rewrite them).\n", cfgPath)
+	case cfgExists && !force:
+		fmt.Fprintf(os.Stderr, "\nmigrate: %s already exists — re-run with --force to overwrite it (the old config and memory are backed up first), or with --history to import chat history only.\n", cfgPath)
 		os.Exit(1)
-	}
-	if err := cfg.Save(); err != nil {
-		fmt.Fprintln(os.Stderr, "\nmigrate: writing config:", err)
-		os.Exit(1)
-	}
-	fmt.Printf("\nwrote %s\n", cfgPath)
+	default:
+		if cfgExists {
+			bak, err := backupFile(cfgPath, time.Now())
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "\nmigrate: backing up the existing config:", err)
+				fmt.Fprintln(os.Stderr, "nothing was written.")
+				os.Exit(1)
+			}
+			fmt.Printf("\nbacked up existing config → %s\n", bak)
+		}
+		if err := cfg.Save(); err != nil {
+			fmt.Fprintln(os.Stderr, "\nmigrate: writing config:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("\nwrote %s\n", cfgPath)
 
-	if mem != "" {
-		store := memory.New(cfg.DataDir, cfg.Agent.MemoryMaxBytes)
-		if err := store.Seed(memory.DefaultNamespace, mem); err != nil {
-			fmt.Fprintln(os.Stderr, "migrate: seeding memory:", err)
-		} else {
-			fmt.Printf("seeded memory → %s\n", store.Path(memory.DefaultNamespace))
+		if mem != "" {
+			ns := cfg.Agent.MemoryNamespace
+			if ns == "" {
+				ns = migrate.MemoryNamespace
+			}
+			store := memory.New(cfg.DataDir, cfg.Agent.MemoryMaxBytes)
+			// Seed replaces the namespace wholesale. Memory already there may
+			// be notes the agent wrote since the last import, so it is copied
+			// aside first; if the copy fails, the memory is not touched.
+			bak, err := backupFile(store.Path(ns), time.Now())
+			switch {
+			case err != nil:
+				fmt.Fprintln(os.Stderr, "migrate: backing up existing memory failed, so memory was NOT replaced:", err)
+				failed = true
+			default:
+				if bak != "" {
+					fmt.Printf("backed up existing memory → %s\n", bak)
+				}
+				if err := store.Seed(ns, mem); err != nil {
+					fmt.Fprintln(os.Stderr, "migrate: seeding memory:", err)
+					failed = true
+				} else {
+					fmt.Printf("seeded memory → %s\n", store.Path(ns))
+				}
+			}
 		}
 	}
+
+	// Chat history is opt-in. It is the slowest and largest part of an import,
+	// it is the part gcrab can least faithfully represent (OpenClaw's parentId
+	// tree versus gcrab's linear log), and nobody should discover thousands of
+	// backfilled sessions because they ran a config import.
+	if history {
+		hrep, err := migrate.ImportHistory(srcDir, dataDir, migrate.HistoryOptions{
+			IncludeResetArchives: includeResets,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "migrate: importing history:", err)
+			failed = true
+		}
+		printHistoryReport(hrep, false)
+		if hrep.Failed > 0 {
+			failed = true
+		}
+	} else {
+		fmt.Println("\nchat history was NOT imported (pass --history to take it).")
+	}
+
+	if failed {
+		fmt.Fprintln(os.Stderr, "\nmigrate: finished with errors (see above).")
+		os.Exit(1)
+	}
 	fmt.Println("\nnext: set any secrets listed above, then run `gcrab doctor`.")
+}
+
+// backupFile copies path to path.bak-<UTC timestamp> (mode 0600) and returns
+// the copy's name. A file that does not exist, or is empty, needs no backup
+// and returns "". It never overwrites an earlier backup.
+func backupFile(path string, now time.Time) (string, error) {
+	b, err := os.ReadFile(path) // #nosec G304 -- the operator's own config or memory file
+	if os.IsNotExist(err) || (err == nil && len(b) == 0) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	bak := path + ".bak-" + now.UTC().Format("20060102T150405Z")
+	for i := 1; ; i++ {
+		f, err := os.OpenFile(bak, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- derived from the path above
+		if os.IsExist(err) && i < 100 {
+			bak = fmt.Sprintf("%s.bak-%s-%d", path, now.UTC().Format("20060102T150405Z"), i)
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if _, err := f.Write(b); err != nil {
+			_ = f.Close()
+			return "", err
+		}
+		return bak, f.Close()
+	}
+}
+
+func printHistoryReport(hrep migrate.HistoryReport, dryRun bool) {
+	verb, written := "imported", "written"
+	if dryRun {
+		verb, written = "would be imported", "would be written"
+	}
+	fmt.Printf("\nhistory: %d session file(s) found, %d session(s) %s, %d of %d record(s) %s\n",
+		hrep.SessionFiles, hrep.Sessions, written, hrep.Imported, hrep.Records, verb)
+	if hrep.Branches > 0 {
+		fmt.Printf("  %d branch point(s) in the parentId tree; %d record(s) on discarded branches\n",
+			hrep.Branches, hrep.BranchDropped)
+	}
+	if hrep.Orphans > 0 {
+		fmt.Printf("  %d record(s) whose parent was not in the same file (kept, treated as roots)\n", hrep.Orphans)
+	}
+	if hrep.ResetArchives > 0 {
+		fmt.Printf("  %d .reset. archive(s) found, %d included\n", hrep.ResetArchives, hrep.ResetImported)
+	}
+	if len(hrep.SkippedRecords) > 0 {
+		fmt.Printf("  record types with no gcrab equivalent, not imported: %s\n", countList(hrep.SkippedRecords))
+	}
+	if len(hrep.Redactions) > 0 {
+		fmt.Printf("  credential-shaped strings REDACTED from history (values not copied; rotate them): %s\n", countList(hrep.Redactions))
+	}
+	for _, n := range hrep.Notes {
+		fmt.Printf("  • %s\n", n)
+	}
+	if !dryRun {
+		fmt.Println("  imported events are marked imported=true; a backfilled hash chain attests to the import, not to the original conversation.")
+	}
+}
+
+// countList renders a count-by-kind map as "kind x2, other x1", sorted.
+func countList(m map[string]int) string {
+	kinds := make([]string, 0, len(m))
+	for k, n := range m {
+		kinds = append(kinds, fmt.Sprintf("%s x%d", k, n))
+	}
+	sort.Strings(kinds)
+	return strings.Join(kinds, ", ")
 }
 
 func printList(title string, items []string) {
