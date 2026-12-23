@@ -181,7 +181,7 @@ func Run() (string, bool) {
 	// than discover as an agent that has forgotten things.
 	for _, n := range nsList {
 		if total, considered := mem.NoteCount(n); total > considered {
-			add("memory notes", false, true, fmt.Sprintf("namespace %s holds %d notes; a turn searches only the newest %d — archive or merge old notes", n, total, considered))
+			add("memory notes", false, true, fmt.Sprintf("namespace %s holds %d notes; a turn searches only %d of them (the agent's own notes first, newest first, then imported ones) — archive or merge old notes", n, total, considered))
 		}
 	}
 	sysT := ctxbudget.EstimateTokens(cfg.Agent.SystemPrompt)

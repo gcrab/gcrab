@@ -41,10 +41,11 @@ func TestImportedMemoryIsKeptWholeAndRecallable(t *testing.T) {
 
 	// Exactly what cmdMigrate does.
 	store := memory.New(t.TempDir(), cfg.Agent.MemoryMaxBytes)
-	n, err := store.SeedNotes(MemoryNamespace, mem)
+	res, err := store.SeedNotes(MemoryNamespace, mem)
 	if err != nil {
 		t.Fatalf("SeedNotes: %v", err)
 	}
+	n := res.Written
 	if n < 3 {
 		t.Errorf("want at least one note per source file, got %d", n)
 	}

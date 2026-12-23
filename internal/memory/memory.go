@@ -209,28 +209,42 @@ func writeAtomic(path, content string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".memory-*.tmp")
+	tmp, err := writeTemp(dir, content)
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
 	defer os.Remove(tmp) // no-op once renamed
-	if err := f.Chmod(0o600); err != nil {
+	return os.Rename(tmp, path)
+}
+
+// writeTemp writes content to a new synced temp file in dir (mode 0600) and
+// returns its path, for the caller to rename into place. On error nothing is
+// left behind.
+func writeTemp(dir, content string) (string, error) {
+	f, err := os.CreateTemp(dir, ".memory-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	fail := func(err error) (string, error) {
 		_ = f.Close()
-		return err
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		return fail(err)
 	}
 	if _, err := f.WriteString(content); err != nil {
-		_ = f.Close()
-		return err
+		return fail(err)
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
+		return fail(err)
 	}
 	if err := f.Close(); err != nil {
-		return err
+		_ = os.Remove(tmp)
+		return "", err
 	}
-	return os.Rename(tmp, path)
+	return tmp, nil
 }
 
 func truncateRunes(s string, n int) string {

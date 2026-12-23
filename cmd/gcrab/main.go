@@ -297,7 +297,8 @@ func cmdSessions() {
 // cmdMigrate imports an OpenClaw or Hermes install into gcrab's config + memory.
 // It writes a fresh config from gcrab's safe defaults (never merging into an
 // existing one), refuses to clobber an existing config.json without --force
-// (and backs up the config it replaces when forced), and prints a
+// (and backs up the config it replaces when forced; an earlier memory import
+// is moved aside, not deleted), and prints a
 // full mapped/skipped/secrets report so the operator can trust it.
 func cmdMigrate() {
 	args := os.Args[2:]
@@ -407,7 +408,7 @@ func cmdMigrate() {
 	case historyOnly:
 		fmt.Printf("\n%s already exists — config and memory left untouched; importing history only (pass --force to rewrite them).\n", cfgPath)
 	case cfgExists && !force:
-		fmt.Fprintf(os.Stderr, "\nmigrate: %s already exists — re-run with --force to overwrite it (the old config is backed up first; memory notes are added to, not replaced), or with --history to import chat history only.\n", cfgPath)
+		fmt.Fprintf(os.Stderr, "\nmigrate: %s already exists — re-run with --force to overwrite it (the old config is backed up first; imported memory replaces the earlier import, which is moved aside, and notes the agent wrote are kept), or with --history to import chat history only.\n", cfgPath)
 		os.Exit(1)
 	default:
 		if cfgExists {
@@ -432,16 +433,34 @@ func cmdMigrate() {
 			}
 			store := memory.New(cfg.DataDir, cfg.Agent.MemoryMaxBytes)
 			// Imported memory becomes note files, one or more per source
-			// file, with no byte cap. Nothing already in the namespace is
-			// replaced except an earlier import of the same source, so the
-			// agent's own notes and any legacy memory file stay as they are
-			// and there is nothing to back up.
-			n, err := store.SeedNotes(ns, mem)
+			// file, with no byte cap. This import replaces the earlier one:
+			// notes from a source that is no longer there are moved aside,
+			// and so is a legacy memory file an earlier migrate wrote. Both
+			// are kept on disk and reported; neither is deleted. Notes the
+			// agent wrote itself are not touched.
+			res, err := store.SeedNotes(ns, mem)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "migrate: seeding memory:", err)
+				if res.Written > 0 {
+					fmt.Fprintf(os.Stderr, "migrate: %d note file(s) were put in place before the failure; no note from the earlier import was removed or moved aside.\n", res.Written)
+				} else {
+					fmt.Fprintln(os.Stderr, "migrate: no memory note was changed.")
+				}
 				failed = true
 			} else {
-				fmt.Printf("seeded memory → %d note file(s) in %s\n", n, store.NotesDir(ns))
+				fmt.Printf("seeded memory → %d note file(s) from %d source(s) in %s\n", res.Written, res.Sources, store.NotesDir(ns))
+				if res.Retired > 0 {
+					fmt.Printf("moved %d note file(s) from an earlier import aside → %s\n  their source is not in this import (deleted, renamed, or imported from another directory); they are no longer recalled. Move them back to keep them.\n", res.Retired, res.AsideDir)
+				}
+				// Only after the notes are safely written.
+				bak, err := store.RetireLegacyImport(ns)
+				switch {
+				case err != nil:
+					fmt.Fprintln(os.Stderr, "migrate: moving the earlier single-file import aside failed, so it is STILL recalled alongside the new notes:", err)
+					failed = true
+				case bak != "":
+					fmt.Printf("moved the earlier single-file import aside → %s (no longer recalled)\n", bak)
+				}
 			}
 		}
 	}
