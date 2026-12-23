@@ -41,9 +41,18 @@ type HistoryOptions struct {
 
 	// MaxFiles bounds the walk. Zero means defaultMaxHistoryFiles.
 	MaxFiles int
+
+	// DryRun reads and counts everything but writes nothing, so the report is
+	// a preview of what a real run would do.
+	DryRun bool
 }
 
 const defaultMaxHistoryFiles = 5000
+
+// maxSessionBytes bounds one session file. A session is refused, and reported,
+// when it is larger: a JSONL file cut at an arbitrary byte would import as a
+// conversation that simply stops, with nothing to say the rest was lost.
+const maxSessionBytes = 64 << 20
 
 // HistoryReport records what the history import did.
 type HistoryReport struct {
@@ -57,6 +66,13 @@ type HistoryReport struct {
 	Branches       int // parents with more than one child
 	BranchDropped  int // records discarded by the branch rule
 	Orphans        int // parentId values with no matching id in the file
+	// AlreadyPresent counts sessions skipped because a log with that name
+	// already exists in the data directory (an earlier import, usually).
+	AlreadyPresent int
+	Failed         int            // session files that could not be imported
+	Symlinks       int            // symlinked entries not followed
+	OtherJSONL     int            // .jsonl files outside a sessions/ directory, ignored
+	Redactions     map[string]int // credential-shaped strings removed, by kind
 	Notes          []string
 }
 
@@ -95,7 +111,7 @@ type ocMessage struct {
 // does not have, and `gcrab verify` on a migrated session would read as
 // evidence about a period it knows nothing about.
 func ImportHistory(srcDir, dataDir string, opts HistoryOptions) (HistoryReport, error) {
-	rep := HistoryReport{SkippedRecords: map[string]int{}}
+	rep := HistoryReport{SkippedRecords: map[string]int{}, Redactions: map[string]int{}}
 	maxFiles := opts.MaxFiles
 	if maxFiles <= 0 {
 		maxFiles = defaultMaxHistoryFiles
@@ -113,10 +129,27 @@ func ImportHistory(srcDir, dataDir string, opts HistoryOptions) (HistoryReport, 
 			return nil
 		}
 		base := d.Name()
-		switch {
-		case strings.HasSuffix(base, ".jsonl"):
+		isLive := strings.HasSuffix(base, ".jsonl")
+		isReset := !isLive && strings.Contains(base, ".jsonl.reset.")
+		if !isLive && !isReset {
+			return nil
+		}
+		// Never follow a symlink: a link named like a session would have its
+		// target read into the event log.
+		if d.Type()&os.ModeSymlink != 0 {
+			rep.Symlinks++
+			return nil
+		}
+		// A session is a .jsonl inside a sessions/ directory. Installs keep
+		// other JSON Lines files too (cron runs, usage ledgers, exports), and
+		// treating each as a conversation would invent sessions from them.
+		if !strings.EqualFold(filepath.Base(filepath.Dir(path)), "sessions") {
+			rep.OtherJSONL++
+			return nil
+		}
+		if isLive {
 			live = append(live, path)
-		case strings.Contains(base, ".jsonl.reset."):
+		} else {
 			resets = append(resets, path)
 		}
 		return nil
@@ -143,12 +176,66 @@ func ImportHistory(srcDir, dataDir string, opts HistoryOptions) (HistoryReport, 
 		todo = todo[:maxFiles]
 	}
 
+	if rep.Symlinks > 0 {
+		rep.note(fmt.Sprintf("%d symlinked session file(s) were NOT followed", rep.Symlinks))
+	}
+	if rep.OtherJSONL > 0 {
+		rep.note(fmt.Sprintf("%d .jsonl file(s) outside a sessions/ directory were ignored (not conversations)", rep.OtherJSONL))
+	}
+
+	// Two agents can each hold a session file with the same name. They are
+	// different conversations, so the second takes its agent's name as a
+	// prefix instead of being appended to the first one's log.
+	taken := map[string]string{}
 	for _, path := range todo {
-		if err := importOneSession(path, dataDir, &rep); err != nil {
-			rep.note(fmt.Sprintf("%s — not imported: %v", filepath.Base(path), err))
+		session := sessionNameFor(path)
+		if first, clash := taken[session]; clash {
+			renamed := agentNameFor(path) + "-" + session
+			if _, again := taken[renamed]; again || agentNameFor(path) == "" {
+				rep.Failed++
+				rep.note(fmt.Sprintf("%s — not imported: its session name %q is already used by %s", relTo(srcDir, path), session, first))
+				continue
+			}
+			rep.note(fmt.Sprintf("%s — imported as session %q, because %q is used by %s", relTo(srcDir, path), renamed, session, first))
+			session = renamed
+		}
+		taken[session] = relTo(srcDir, path)
+
+		if err := importOneSession(path, session, dataDir, opts.DryRun, &rep); err != nil {
+			rep.Failed++
+			rep.note(fmt.Sprintf("%s — not imported: %v", relTo(srcDir, path), err))
 		}
 	}
+	if rep.AlreadyPresent > 0 {
+		rep.note(fmt.Sprintf("%d session(s) already exist in the data directory and were left untouched (an import never appends to an existing log)", rep.AlreadyPresent))
+	}
 	return rep, nil
+}
+
+// relTo names a file relative to the directory being imported.
+func relTo(root, path string) string {
+	if r, err := filepath.Rel(root, path); err == nil && !strings.HasPrefix(r, "..") {
+		return filepath.ToSlash(r)
+	}
+	return filepath.Base(path)
+}
+
+// agentNameFor returns the <agent> in .../agents/<agent>/sessions/<file>, or
+// "" when the file is not laid out that way.
+func agentNameFor(path string) string {
+	sessions := filepath.Dir(path)
+	agent := filepath.Dir(sessions)
+	if agent == sessions || agent == "." || agent == string(filepath.Separator) {
+		return ""
+	}
+	return filepath.Base(agent)
+}
+
+// sessionExists reports whether the data directory already holds a log for
+// this session name.
+func sessionExists(dataDir, session string) bool {
+	evs, _, err := eventlog.ReadTolerant(dataDir, session)
+	return err == nil && len(evs) > 0
 }
 
 // sessionNameFor derives a gcrab session id from an OpenClaw file name. A
@@ -164,10 +251,23 @@ func sessionNameFor(path string) string {
 	return strings.TrimSuffix(base, ".jsonl")
 }
 
-func importOneSession(path, dataDir string, rep *HistoryReport) error {
-	b, err := readCapped(path)
+func importOneSession(path, session, dataDir string, dryRun bool, rep *HistoryReport) error {
+	// Importing is not idempotent by nature: the log is append-only, so a
+	// second run would append every record again and the session would read as
+	// the same conversation twice. A session whose log already exists is
+	// skipped whole. It is checked before the source is read, so a re-run over
+	// thousands of imported sessions is cheap.
+	if sessionExists(dataDir, session) {
+		rep.AlreadyPresent++
+		return nil
+	}
+
+	b, truncated, err := readCapped(path, maxSessionBytes)
 	if err != nil {
 		return err
+	}
+	if truncated {
+		return fmt.Errorf("larger than %d MB; refusing to import a cut-off conversation", maxSessionBytes>>20)
 	}
 
 	var recs []ocRecord
@@ -199,14 +299,18 @@ func importOneSession(path, dataDir string, rep *HistoryReport) error {
 	rep.BranchDropped += dropped
 	rep.Orphans += orphans
 
-	session := sessionNameFor(path)
-	log, err := eventlog.Open(dataDir, session)
-	if err != nil {
-		return err
+	// appendEvent writes one event, or only counts it on a dry run.
+	appendEvent := func(kind eventlog.Kind, text string, meta map[string]any) error { return nil }
+	if !dryRun {
+		log, err := eventlog.Open(dataDir, session)
+		if err != nil {
+			return err
+		}
+		defer log.Close()
+		appendEvent = log.Append
 	}
-	defer log.Close()
 
-	if err := log.Append(eventlog.UserMessage, fmt.Sprintf(
+	if err := appendEvent(eventlog.UserMessage, fmt.Sprintf(
 		"[imported from OpenClaw: %s — %d records. This log was backfilled; its hash chain attests only to the import, not to the original conversation.]",
 		filepath.Base(path), len(recs)), map[string]any{
 		"imported": true, "imported_from": "openclaw", "source_file": filepath.Base(path),
@@ -234,7 +338,14 @@ func importOneSession(path, dataDir string, rep *HistoryReport) error {
 		if t, err := time.Parse(time.RFC3339, r.Timestamp); err == nil {
 			meta["source_time"] = t.UTC().Format(time.RFC3339)
 		}
-		if err := log.Append(kind, text, meta); err != nil {
+		// A transcript is where pasted tokens actually live. The log is not
+		// sent to the model wholesale, but it is replayed into context and it
+		// is a second copy of the credential on disk.
+		text, found := redactCredentials(text)
+		for k, n := range found {
+			rep.Redactions[k] += n
+		}
+		if err := appendEvent(kind, text, meta); err != nil {
 			return err
 		}
 		rep.Imported++
