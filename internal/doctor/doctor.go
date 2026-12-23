@@ -94,8 +94,8 @@ func Run() (string, bool) {
 	// Effective deny backstop: operators must be able to SEE that their config
 	// extended the defaults rather than replacing them.
 	pol := policy.New(cfg.Policy, cfg.DataDir)
-	add("policy", true, false, fmt.Sprintf("exec_mode=%s, %d deny rules active (defaults are always included)",
-		pol.ExecMode(), len(pol.DenyRules())))
+	add("policy", true, false, fmt.Sprintf("exec_mode=%s, memory_mode=%s, %d deny rules active (defaults are always included)",
+		pol.ExecMode(), pol.MemoryMode(), len(pol.DenyRules())))
 
 	// Spend cap: is there a brake, and can a $ cap actually be enforced?
 	model := cfg.Anthropic.Model

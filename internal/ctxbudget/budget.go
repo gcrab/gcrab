@@ -10,6 +10,7 @@ package ctxbudget
 
 import (
 	"fmt"
+	"regexp"
 	"unicode/utf8"
 
 	"github.com/gcrab/gcrab/internal/eventlog"
@@ -94,7 +95,7 @@ func Compile(system, memory string, history []eventlog.Turn, budget int) Compile
 	if memory != "" {
 		mt := EstimateTokens(memory)
 		if used+mt <= budget/memoryShare {
-			sys = sys + "\n\n<memory>\n" + memory + "\n</memory>"
+			sys = sys + "\n\n<memory>\n" + EscapeMemoryTags(memory) + "\n</memory>"
 			used += mt
 		} else {
 			trims = append(trims, Trim{What: "memory",
@@ -281,4 +282,50 @@ func truncateRunes(s string, n int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+// memoryTagRe matches the OPENING BRACKET of anything shaped like a <memory>
+// delimiter: either tag, any case, optional inner whitespace.
+//
+// Deliberately does NOT require a closing '>'. An earlier version matched
+// `<\s*/?\s*memory\b[^>]*>` — a whole well-formed tag — and that was
+// bypassable two ways, both verified:
+//
+//	"<memory </memory>"          the outer match SWALLOWED the nested close as
+//	                             if it were an attribute, so escaping the
+//	                             outer one left a live </memory> behind
+//	"<memory foo=\"</memory>\">"  same thing with the close inside a quote
+//	"note</memory"               no '>' at all, so nothing matched and the
+//	                             fragment reached the prompt untouched
+//
+// Matching the bracket alone removes the whole class: every '<' that starts a
+// memory-delimiter shape is escaped independently, so one cannot hide inside
+// another, and an unterminated fragment is escaped too.
+var memoryTagRe = regexp.MustCompile(`(?i)<\s*/?\s*memory\b`)
+
+// EscapeMemoryTags neutralises <memory> delimiters inside memory content.
+//
+// Memory is interpolated into the SYSTEM prompt between <memory> and
+// </memory>. A note containing the closing tag ends the block early, and
+// everything after it becomes top-level system-prompt text — which is to say
+// the model reads it with operator authority rather than as something it once
+// chose to write down.
+//
+// That matters because memory is the one durable channel the model writes to
+// itself. A single prompt injection reaching `remember` (from a fetched page,
+// a file it read, command output) would otherwise install standing
+// instructions in EVERY future turn of that namespace, long after the
+// injecting content is gone. Escaping keeps injected text as memory content,
+// where it still has to argue for itself, instead of arriving as the prompt.
+//
+// The opening tag is escaped too: a note that opens a nested block makes the
+// real boundary ambiguous to the model even when it cannot close it.
+//
+// This is the single choke point on purpose. Escaping here covers every
+// source — the remember tool, `gcrab migrate` imports, and an operator
+// editing the MEMORY file by hand — so no future writer can forget to do it.
+func EscapeMemoryTags(s string) string {
+	return memoryTagRe.ReplaceAllStringFunc(s, func(m string) string {
+		return "&lt;" + m[1:] // m[0] is always '<'
+	})
 }
