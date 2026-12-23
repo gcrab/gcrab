@@ -518,9 +518,13 @@ func (r *Registry) remember(ns, note string, ap policy.Approver) Result {
 		meta["decision"] = "approved_by_operator"
 	}
 
-	if err := r.mem.Append(ns, note); err != nil {
+	path, err := r.mem.AppendNote(ns, note)
+	if err != nil {
 		return Result{Content: "remember: " + err.Error(), IsError: true, Meta: meta}
 	}
+	// One note, one file. Nothing is evicted to make room for it, so a new
+	// note never costs an old one — which is what the byte-capped rollup did.
+	meta["note_file"] = filepath.Base(path)
 	return Result{Content: "noted.", Meta: meta}
 }
 
