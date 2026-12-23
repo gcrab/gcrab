@@ -1,7 +1,11 @@
 package tools
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gcrab/gcrab/internal/config"
@@ -16,6 +20,18 @@ func testRegistry(t *testing.T) *Registry {
 	cfg.Agent.WorkspaceDir = ws
 	mem := memory.New(t.TempDir(), 1024)
 	return NewRegistry(cfg.Agent, policy.New(cfg.Policy), nil, mem)
+}
+
+// testRegistryWS is testRegistry plus the workspace root, for tests that have
+// to inspect what did or did not land on disk.
+func testRegistryWS(t *testing.T) (*Registry, string) {
+	t.Helper()
+	ws := t.TempDir()
+	cfg := config.Default()
+	cfg.Agent.WorkspaceDir = ws
+	mem := memory.New(t.TempDir(), 1024)
+	r := NewRegistry(cfg.Agent, policy.New(cfg.Policy), nil, mem)
+	return r, r.root()
 }
 
 func TestWorkspaceJail(t *testing.T) {
@@ -59,5 +75,169 @@ func TestMemoryCap(t *testing.T) {
 	}
 	if got := len(mem.Read("default")); got > 700 { // cap + trim notice slack
 		t.Fatalf("memory exceeded cap: %d bytes", got)
+	}
+}
+
+// --- write_file size cap -----------------------------------------------
+//
+// write_file is the only tool that can consume unbounded disk, and the only
+// one where truncating the payload would be silent corruption rather than a
+// visible cut. Both properties are tested, plus the ordering that makes the
+// refusal safe: nothing on disk may change.
+
+func TestWriteFileRefusesOversizeContent(t *testing.T) {
+	r, ws := testRegistryWS(t)
+
+	res := r.Run(context.Background(), "write_file", map[string]any{
+		"path":    "big.txt",
+		"content": strings.Repeat("a", maxWriteFile+1),
+	})
+
+	if !res.IsError {
+		t.Fatalf("a write of maxWriteFile+1 bytes must be refused, got success: %q", res.Content)
+	}
+	if !strings.Contains(res.Content, "refused") {
+		t.Errorf("the refusal must say so plainly; got %q", res.Content)
+	}
+	if got := res.Meta["decision"]; got != "rejected_too_large" {
+		t.Errorf("decision = %v, want rejected_too_large (the event log has to show WHY)", got)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "big.txt")); !os.IsNotExist(err) {
+		t.Errorf("a refused write must not create the file; Stat err = %v", err)
+	}
+}
+
+func TestWriteFileAtTheLimitStillWorks(t *testing.T) {
+	r, ws := testRegistryWS(t)
+
+	res := r.Run(context.Background(), "write_file", map[string]any{
+		"path":    "atlimit.txt",
+		"content": strings.Repeat("a", maxWriteFile),
+	})
+
+	if res.IsError {
+		t.Fatalf("exactly maxWriteFile bytes must be allowed; got %q", res.Content)
+	}
+	fi, err := os.Stat(filepath.Join(ws, "atlimit.txt"))
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if fi.Size() != maxWriteFile {
+		t.Errorf("wrote %d bytes, want %d", fi.Size(), maxWriteFile)
+	}
+}
+
+// The ordering guarantee: an oversized write must be rejected BEFORE the
+// O_TRUNC open, so an existing file survives intact. Without this, a model
+// could empty any file in the workspace by writing too much to it.
+func TestOversizeWriteLeavesExistingFileIntact(t *testing.T) {
+	r, ws := testRegistryWS(t)
+	target := filepath.Join(ws, "keep.txt")
+	const original = "important contents that must survive"
+	if err := os.WriteFile(target, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res := r.Run(context.Background(), "write_file", map[string]any{
+		"path":    "keep.txt",
+		"content": strings.Repeat("b", maxWriteFile+1),
+	})
+	if !res.IsError {
+		t.Fatalf("expected refusal, got %q", res.Content)
+	}
+
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != original {
+		t.Errorf("the existing file was modified by a refused write:\n got %q\nwant %q", got, original)
+	}
+}
+
+// A refused write must not leave the directory tree it would have needed.
+func TestOversizeWriteCreatesNoDirectories(t *testing.T) {
+	r, ws := testRegistryWS(t)
+
+	res := r.Run(context.Background(), "write_file", map[string]any{
+		"path":    "a/b/c/deep.txt",
+		"content": strings.Repeat("c", maxWriteFile+1),
+	})
+	if !res.IsError {
+		t.Fatalf("expected refusal, got %q", res.Content)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "a")); !os.IsNotExist(err) {
+		t.Errorf("a refused write created directories; Stat(a) err = %v", err)
+	}
+}
+
+// --- workspace root resolution -----------------------------------------
+//
+// Containment is a prefix comparison against the workspace root, so the root
+// must be the real path. `gcrab run` mkdirs the workspace before building the
+// registry, but an embedder using the public API need not, and the
+// constructor's EvalSymlinks fails on a directory that does not exist yet.
+
+func TestRootIsResolvedEvenWhenWorkspaceIsCreatedLater(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	// Workspace is UNDER a symlink and does not exist yet, so the constructor
+	// cannot resolve it.
+	ws := filepath.Join(link, "workspace")
+	r := NewRegistry(
+		config.AgentConfig{WorkspaceDir: ws},
+		policy.New(config.PolicyConfig{ExecMode: "deny"}),
+		nil, memory.New(t.TempDir(), 4096),
+	)
+
+	res := r.Run(context.Background(), "write_file", map[string]any{
+		"path": "note.txt", "content": "hello",
+	})
+	if res.IsError {
+		t.Fatalf("write into a not-yet-created workspace should work: %q", res.Content)
+	}
+
+	wantRoot := filepath.Join(real, "workspace")
+	if got := r.root(); got != wantRoot {
+		t.Errorf("root() = %q, want the resolved path %q", got, wantRoot)
+	}
+	if _, err := os.Stat(filepath.Join(wantRoot, "note.txt")); err != nil {
+		t.Errorf("file not found at the resolved root: %v", err)
+	}
+}
+
+// Resolution happens once and is safe under the concurrent tool calls a
+// multi-chat channel produces.
+func TestRootResolutionIsConcurrencySafe(t *testing.T) {
+	ws := filepath.Join(t.TempDir(), "late")
+	r := NewRegistry(
+		config.AgentConfig{WorkspaceDir: ws},
+		policy.New(config.PolicyConfig{ExecMode: "deny"}),
+		nil, memory.New(t.TempDir(), 4096),
+	)
+
+	var wg sync.WaitGroup
+	roots := make([]string, 16)
+	for i := range roots {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			roots[i] = r.root()
+		}(i)
+	}
+	wg.Wait()
+
+	for i, got := range roots {
+		if got != roots[0] {
+			t.Fatalf("goroutine %d saw root %q, goroutine 0 saw %q", i, got, roots[0])
+		}
 	}
 }
