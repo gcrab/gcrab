@@ -284,9 +284,24 @@ func truncateRunes(s string, n int) string {
 	return s[:cut]
 }
 
-// memoryTagRe matches the <memory> delimiters in any form a note could carry
-// them: either tag, any case, optional inner whitespace, and any attributes.
-var memoryTagRe = regexp.MustCompile(`(?i)<\s*/?\s*memory\b[^>]*>`)
+// memoryTagRe matches the OPENING BRACKET of anything shaped like a <memory>
+// delimiter: either tag, any case, optional inner whitespace.
+//
+// Deliberately does NOT require a closing '>'. An earlier version matched
+// `<\s*/?\s*memory\b[^>]*>` — a whole well-formed tag — and that was
+// bypassable two ways, both verified:
+//
+//	"<memory </memory>"          the outer match SWALLOWED the nested close as
+//	                             if it were an attribute, so escaping the
+//	                             outer one left a live </memory> behind
+//	"<memory foo=\"</memory>\">"  same thing with the close inside a quote
+//	"note</memory"               no '>' at all, so nothing matched and the
+//	                             fragment reached the prompt untouched
+//
+// Matching the bracket alone removes the whole class: every '<' that starts a
+// memory-delimiter shape is escaped independently, so one cannot hide inside
+// another, and an unterminated fragment is escaped too.
+var memoryTagRe = regexp.MustCompile(`(?i)<\s*/?\s*memory\b`)
 
 // EscapeMemoryTags neutralises <memory> delimiters inside memory content.
 //
@@ -311,6 +326,6 @@ var memoryTagRe = regexp.MustCompile(`(?i)<\s*/?\s*memory\b[^>]*>`)
 // editing the MEMORY file by hand — so no future writer can forget to do it.
 func EscapeMemoryTags(s string) string {
 	return memoryTagRe.ReplaceAllStringFunc(s, func(m string) string {
-		return "&lt;" + m[1:]
+		return "&lt;" + m[1:] // m[0] is always '<'
 	})
 }
