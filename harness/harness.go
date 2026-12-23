@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/gcrab/gcrab/internal/budget"
@@ -268,27 +269,58 @@ func (s *toolSet) Defs() []provider.ToolDef {
 }
 
 func (s *toolSet) RunWith(ctx context.Context, name string, input map[string]any, ap policy.Approver, memNS string) tools.Result {
-	t, ok := s.tools[name]
+	// Resolve the name before anything else. An EXACT allowlist match always
+	// wins, so an embedder's own tool called "run" or "note" is never captured
+	// by the shim's alias for exec or remember.
+	resolved := name
+	if _, ok := s.tools[resolved]; !ok {
+		if canon, _, _ := tools.NormalizeCall(name, input); canon != name {
+			if _, ok := s.tools[canon]; ok {
+				resolved = canon
+			}
+		}
+	}
+	t, ok := s.tools[resolved]
 	if !ok {
 		return tools.Result{Content: "unknown tool: " + name, IsError: true,
 			Meta: map[string]any{"decision": string(Deny), "reason": "not in the allowlist"}}
 	}
+
+	// Normalize the arguments BEFORE gating. The builtins normalize alias
+	// argument keys on dispatch (file->path, data->content, cmd->command), so
+	// gating the raw map let a model slip a call past a gate that inspected
+	// {"file": "secret.txt"}, found no "path" to object to, allowed it, and
+	// then watched the shim rewrite it into exactly the call the gate forbids.
+	// The gate and the approver must see what will RUN. NormalizeCall is
+	// idempotent, so the registry normalizing again on dispatch is a no-op.
+	_, input, shimmed := tools.NormalizeCall(resolved, input)
+
 	var gateMeta map[string]any
 	if s.gate != nil {
-		d, reason := s.gate(name, input)
+		d, reason := s.gate(resolved, input)
 		switch d {
 		case Allow:
 			gateMeta = map[string]any{"decision": string(Allow), "reason": reason}
 		case Ask:
-			if ap == nil || !ap.Approve(name, reason) {
-				return tools.Result{Content: name + ": not approved", IsError: true,
+			// The approver is given the arguments, not just the tool name and
+			// the gate's own reason. "Approve write_file?" is not a question
+			// anyone can answer: the path and the content are the decision.
+			if ap == nil || !ap.Approve(resolved, describeCall(resolved, input, reason)) {
+				return tools.Result{Content: resolved + ": not approved", IsError: true,
 					Meta: map[string]any{"decision": "ask_refused", "reason": reason}}
 			}
 			gateMeta = map[string]any{"decision": "ask_approved", "reason": reason}
 		default: // Deny, or anything unrecognised: fail closed
-			return tools.Result{Content: name + ": denied by policy", IsError: true,
+			return tools.Result{Content: resolved + ": denied by policy", IsError: true,
 				Meta: map[string]any{"decision": string(Deny), "reason": reason}}
 		}
+	}
+	if shimmed {
+		if gateMeta == nil {
+			gateMeta = map[string]any{}
+		}
+		gateMeta["shim"] = "normalized"
+		gateMeta["shim_from"] = name
 	}
 	res := t.Run(withMemNS(ctx, memNS), input, ap)
 	out := tools.Result{Content: res.Content, IsError: res.IsError, Meta: res.Meta}
@@ -312,4 +344,52 @@ func withMemNS(ctx context.Context, ns string) context.Context {
 func memNSFrom(ctx context.Context) string {
 	ns, _ := ctx.Value(memNSKey{}).(string)
 	return ns
+}
+
+// maxApprovalValue bounds one rendered argument value in an approval prompt.
+const maxApprovalValue = 400
+
+// describeCall renders a tool call for a human deciding whether to allow it.
+//
+// A value too large to show is reported as its size and NOT shown. It is
+// deliberately not abbreviated to a prefix: a harmless-looking opening is not
+// consent to the rest, and the tail is where anything worth hiding would go.
+// Saying "4096 bytes, not shown" tells the operator plainly that they are
+// being asked to decide without seeing it, which is a thing they can refuse.
+//
+// Keys are sorted so the same call always reads the same way.
+func describeCall(name string, input map[string]any, reason string) string {
+	keys := make([]string, 0, len(input))
+	for k := range input {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		switch v := input[k].(type) {
+		case string:
+			if len(v) > maxApprovalValue {
+				parts = append(parts, fmt.Sprintf("%s=<%d bytes, not shown>", k, len(v)))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s=%q", k, v))
+			}
+		default:
+			rendered := fmt.Sprintf("%v", v)
+			if len(rendered) > maxApprovalValue {
+				parts = append(parts, fmt.Sprintf("%s=<%d bytes, not shown>", k, len(rendered)))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s=%s", k, rendered))
+			}
+		}
+	}
+
+	call := name
+	if len(parts) > 0 {
+		call += " " + strings.Join(parts, " ")
+	}
+	if reason != "" {
+		return call + " — " + reason
+	}
+	return call
 }

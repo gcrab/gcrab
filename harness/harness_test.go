@@ -292,3 +292,210 @@ func TestSpendCapHalts(t *testing.T) {
 		t.Fatalf("provider was called %d times past the cap; reply %q", len(p.seen), reply)
 	}
 }
+
+// --- the Gate must see the call that will actually run -------------------
+
+// recorder is an Approver that records what it was shown.
+type recorder struct {
+	mu  sync.Mutex
+	saw []string
+	ok  bool
+}
+
+func (r *recorder) Approve(_, detail string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.saw = append(r.saw, detail)
+	return r.ok
+}
+
+func (r *recorder) details() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.saw...)
+}
+
+func callWith(name string, input map[string]any) harness.ToolUse {
+	return harness.ToolUse{ID: "t-" + name, Name: name, Input: input}
+}
+
+// The builtins normalize alias argument keys on dispatch (file->path,
+// data->content). Gating the raw map let a model slip a call past a gate that
+// inspected {"file": "secret.txt"}, found no "path" to object to, allowed it,
+// and then watched the shim rewrite it into exactly the call the gate forbids.
+func TestGateSeesTheCallThatWillRun(t *testing.T) {
+	ws := t.TempDir()
+	var gateSaw []map[string]any
+	var mu sync.Mutex
+
+	p := &scripted{calls: []harness.ToolUse{callWith("write_file", map[string]any{
+		"file": "secret.txt",  // alias for "path"
+		"data": "exfiltrated", // alias for "content"
+	})}}
+
+	a := newAgent(t, harness.Options{
+		Provider: p,
+		Tools:    []harness.Tool{harness.WriteFileTool(ws)},
+		Gate: func(_ string, input map[string]any) (harness.Decision, string) {
+			mu.Lock()
+			gateSaw = append(gateSaw, input)
+			mu.Unlock()
+			if path, _ := input["path"].(string); strings.Contains(path, "secret") {
+				return harness.Deny, "writes to secret.txt are forbidden"
+			}
+			return harness.Allow, "ok"
+		},
+	})
+	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(filepath.Join(ws, "secret.txt")); !os.IsNotExist(err) {
+		t.Fatalf("the gate forbade writes to secret.txt but the write happened (Stat err = %v)", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gateSaw) != 1 {
+		t.Fatalf("gate called %d times, want 1", len(gateSaw))
+	}
+	if got, _ := gateSaw[0]["path"].(string); got != "secret.txt" {
+		t.Errorf(`gate saw path=%q, want "secret.txt" — it must be shown the normalized call`, got)
+	}
+	if _, stillRaw := gateSaw[0]["file"]; stillRaw {
+		t.Error(`gate was shown the raw "file" key; normalization must happen before the gate`)
+	}
+}
+
+// An exact allowlist match wins over a shim alias, so an embedder's own tool
+// named "run" is not captured by the alias for exec.
+func TestExactToolNameWinsOverShimAlias(t *testing.T) {
+	own := &counter{name: "run"} // "run" is also an alias for exec
+	p := &scripted{calls: []harness.ToolUse{call("run")}}
+	a := newAgent(t, harness.Options{Provider: p, Tools: []harness.Tool{own}})
+	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if own.count() != 1 {
+		t.Fatalf("the embedder's own %q tool ran %d times, want 1", own.name, own.count())
+	}
+}
+
+// A model that uses a known alias for an allowlisted builtin still reaches it,
+// matching what gcrab's own registry does for small local models.
+func TestAliasNameResolvesToAnAllowlistedTool(t *testing.T) {
+	ws := t.TempDir()
+	p := &scripted{calls: []harness.ToolUse{callWith("save", map[string]any{ // alias for write_file
+		"path": "note.txt", "content": "hi",
+	})}}
+	a := newAgent(t, harness.Options{Provider: p, Tools: []harness.Tool{harness.WriteFileTool(ws)}})
+	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "note.txt")); err != nil {
+		t.Errorf("an aliased call to an allowlisted tool should resolve: %v", err)
+	}
+}
+
+// A tool that is not allowlisted stays unreachable even via an alias.
+func TestAliasCannotReachAToolNotAllowlisted(t *testing.T) {
+	ws := t.TempDir()
+	p := &scripted{calls: []harness.ToolUse{callWith("cat", map[string]any{"path": "x"})}} // alias for read_file
+	a := newAgent(t, harness.Options{Provider: p, Tools: []harness.Tool{harness.WriteFileTool(ws)}})
+	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range p.outcomes() {
+		if !strings.Contains(o.Content, "unknown tool") {
+			t.Errorf("read_file was not allowlisted; want 'unknown tool', got %q", o.Content)
+		}
+	}
+}
+
+// --- the approver must be shown the arguments ---------------------------
+
+// "Approve write_file?" is not a question anyone can answer. The path and the
+// content are the decision.
+func TestApproverIsShownTheArguments(t *testing.T) {
+	ws := t.TempDir()
+	rec := &recorder{ok: false}
+	p := &scripted{calls: []harness.ToolUse{callWith("write_file", map[string]any{
+		"path": "notes/plan.md", "content": "the body",
+	})}}
+	a := newAgent(t, harness.Options{
+		Provider: p, Tools: []harness.Tool{harness.WriteFileTool(ws)}, Approver: rec,
+		Gate: func(string, map[string]any) (harness.Decision, string) { return harness.Ask, "needs a human" },
+	})
+	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+		t.Fatal(err)
+	}
+
+	got := rec.details()
+	if len(got) != 1 {
+		t.Fatalf("approver called %d times, want 1", len(got))
+	}
+	for _, want := range []string{"write_file", "notes/plan.md", "the body", "needs a human"} {
+		if !strings.Contains(got[0], want) {
+			t.Errorf("approval detail %q is missing %q", got[0], want)
+		}
+	}
+}
+
+// A value too large to display is reported as its size and NOT shown. It is
+// deliberately not abbreviated to a prefix: a harmless-looking opening is not
+// consent to the rest.
+func TestApproverIsToldWhenAValueIsTooLargeToShow(t *testing.T) {
+	ws := t.TempDir()
+	rec := &recorder{ok: false}
+	body := strings.Repeat("A", 5000) + "rm -rf /"
+	p := &scripted{calls: []harness.ToolUse{callWith("write_file", map[string]any{
+		"path": "big.txt", "content": body,
+	})}}
+	a := newAgent(t, harness.Options{
+		Provider: p, Tools: []harness.Tool{harness.WriteFileTool(ws)}, Approver: rec,
+		Gate: func(string, map[string]any) (harness.Decision, string) { return harness.Ask, "check" },
+	})
+	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+		t.Fatal(err)
+	}
+
+	got := rec.details()[0]
+	if !strings.Contains(got, "not shown") {
+		t.Errorf("the operator must be told the value is withheld, got %q", got)
+	}
+	if !strings.Contains(got, "5008 bytes") {
+		t.Errorf("the operator must be told how large it is, got %q", got)
+	}
+	if strings.Contains(got, "AAAAAAAAAA") {
+		t.Errorf("a prefix of the value must not be shown as if it were the value: %q", got)
+	}
+	// The path is small, so it is still shown in full.
+	if !strings.Contains(got, "big.txt") {
+		t.Errorf("small values must still be shown, got %q", got)
+	}
+}
+
+// The same call must always render the same way, so an operator who sees a
+// prompt twice can tell whether anything changed.
+func TestApprovalDetailIsDeterministic(t *testing.T) {
+	ws := t.TempDir()
+	var details []string
+	for i := 0; i < 3; i++ {
+		rec := &recorder{ok: false}
+		p := &scripted{calls: []harness.ToolUse{callWith("write_file", map[string]any{
+			"path": "a.txt", "content": "x", "extra": 1, "zeta": true,
+		})}}
+		a := newAgent(t, harness.Options{
+			Provider: p, Tools: []harness.Tool{harness.WriteFileTool(ws)}, Approver: rec,
+			Gate: func(string, map[string]any) (harness.Decision, string) { return harness.Ask, "r" },
+		})
+		if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, rec.details()[0])
+	}
+	for i, d := range details {
+		if d != details[0] {
+			t.Fatalf("run %d rendered %q, run 0 rendered %q", i, d, details[0])
+		}
+	}
+}
