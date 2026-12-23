@@ -17,6 +17,7 @@ type builtin struct {
 	def       ToolDef
 	reg       *tools.Registry
 	bound     bool
+	memMode   string // "allow" | "ask" | "deny"; set by bind
 }
 
 // ReadFileTool is gcrab's read_file, jailed to workspace: paths are relative,
@@ -54,9 +55,10 @@ func (b *builtin) registry(mem *memory.Store, memMax int) *tools.Registry {
 	return tools.NewRegistry(cfg, pol, refuseAll{}, mem)
 }
 
-func (b *builtin) bind(mem *memory.Store, memMax int) {
+func (b *builtin) bind(mem *memory.Store, memMax int, memMode string) {
 	b.reg = b.registry(mem, memMax)
 	b.bound = true
+	b.memMode = memMode
 }
 
 func (b *builtin) Def() ToolDef { return b.def }
@@ -65,6 +67,67 @@ func (b *builtin) Run(ctx context.Context, input map[string]any, ap Approver) Re
 	if b.name == "remember" && (!b.bound || memNSFrom(ctx) == "") {
 		return Result{Content: "remember: only works inside an Agent", IsError: true}
 	}
-	r := b.reg.RunWith(ctx, b.name, input, refuseAll{}, memNSFrom(ctx))
-	return Result{Content: r.Content, IsError: r.IsError, Meta: r.Meta}
+	var memMeta map[string]any
+	if b.name == "remember" {
+		res, meta, ok := b.checkMemory(input, ap)
+		if !ok {
+			return res
+		}
+		memMeta = meta
+	}
+	// The turn's approver is passed through, not replaced with a refusal: a
+	// builtin that needs a person's yes must be able to reach the person the
+	// embedder routed this turn to.
+	if ap == nil {
+		ap = refuseAll{}
+	}
+	r := b.reg.RunWith(ctx, b.name, input, ap, memNSFrom(ctx))
+	out := Result{Content: r.Content, IsError: r.IsError, Meta: r.Meta}
+	if memMeta != nil {
+		if out.Meta == nil {
+			out.Meta = map[string]any{}
+		}
+		for k, v := range memMeta {
+			out.Meta[k] = v
+		}
+	}
+	return out
+}
+
+// checkMemory applies Options.MemoryMode to one remember call. ok is false
+// when the call must not run, and res is then the refusal.
+//
+// Memory is the model's only durable write: a note lands in the system prompt
+// of every later turn in its namespace, long after whatever prompted it has
+// gone. In ask mode the approver is shown the note itself, and a note that
+// cannot be shown in full is refused rather than asked about, for the same
+// reason the gate refuses an undisplayable call.
+func (b *builtin) checkMemory(input map[string]any, ap Approver) (res Result, meta map[string]any, ok bool) {
+	switch b.memMode {
+	case "deny":
+		return Result{Content: "remember: denied by policy.", IsError: true,
+			Meta: map[string]any{"memory_decision": "deny", "memory_reason": "MemoryMode=deny"}}, nil, false
+	case "ask":
+		_, norm, _ := tools.NormalizeCall("remember", input)
+		note, _ := norm["note"].(string)
+		meta = map[string]any{"memory_reason": "MemoryMode=ask"}
+		if len(note) > maxApprovalValue {
+			meta["memory_decision"] = "ask_refused_undisplayable"
+			return Result{Content: "remember: refused — the note is too long to show in full, so it cannot be approved.",
+				IsError: true, Meta: meta}, nil, false
+		}
+		if ap == nil {
+			meta["memory_decision"] = "denied_no_approver"
+			return Result{Content: "remember: requires approval, but no approver is available.",
+				IsError: true, Meta: meta}, nil, false
+		}
+		if !ap.Approve("remember", note) {
+			meta["memory_decision"] = "ask_refused"
+			return Result{Content: "remember: not approved.", IsError: true, Meta: meta}, nil, false
+		}
+		meta["memory_decision"] = "ask_approved"
+		return Result{}, meta, true
+	default:
+		return Result{}, nil, true
+	}
 }

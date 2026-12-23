@@ -571,3 +571,194 @@ func TestDisplayableCallIsStillApprovable(t *testing.T) {
 		t.Errorf("an approved, fully-displayed call should run: %v", err)
 	}
 }
+
+// --- review follow-ups: custom tools, argument names, MemoryMode ----------
+
+// capture is an embedder's tool that records the arguments it was run with.
+type capture struct {
+	name string
+	mu   sync.Mutex
+	got  []map[string]any
+}
+
+func (c *capture) Def() harness.ToolDef {
+	return harness.ToolDef{Name: c.name, Description: "test tool",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}}
+}
+
+func (c *capture) Run(_ context.Context, in map[string]any, _ harness.Approver) harness.Result {
+	c.mu.Lock()
+	c.got = append(c.got, in)
+	c.mu.Unlock()
+	return harness.Result{Content: "ran " + c.name}
+}
+
+func (c *capture) inputs() []map[string]any { c.mu.Lock(); defer c.mu.Unlock(); return c.got }
+
+// The shim's alias tables are keyed by tool name. An embedder's own tool that
+// shares a name with a builtin ("remember", "write_file") used to have its
+// arguments rewritten (text->note, file->path) before its gate and its Run saw
+// them. A custom tool must receive exactly what the model sent.
+func TestCustomToolArgumentsAreNotRewritten(t *testing.T) {
+	for _, tc := range []struct {
+		tool string
+		in   map[string]any
+	}{
+		{"remember", map[string]any{"text": "mine"}},
+		{"write_file", map[string]any{"file": "a.txt", "data": "b"}},
+		{"read_file", map[string]any{"filename": "a.txt"}},
+	} {
+		own := &capture{name: tc.tool}
+		var gateSaw map[string]any
+		p := &scripted{calls: []harness.ToolUse{callWith(tc.tool, tc.in)}}
+		a := newAgent(t, harness.Options{Provider: p, Tools: []harness.Tool{own},
+			Gate: func(_ string, in map[string]any) (harness.Decision, string) {
+				gateSaw = in
+				return harness.Allow, "ok"
+			}})
+		if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+			t.Fatal(err)
+		}
+		got := own.inputs()
+		if len(got) != 1 {
+			t.Fatalf("%s: ran %d times, want 1", tc.tool, len(got))
+		}
+		for k, v := range tc.in {
+			if got[0][k] != v {
+				t.Errorf("%s: custom tool got %v, want the model's own arguments %v", tc.tool, got[0], tc.in)
+			}
+			if gateSaw[k] != v {
+				t.Errorf("%s: gate saw %v, want the model's own arguments %v", tc.tool, gateSaw, tc.in)
+			}
+		}
+		if len(got[0]) != len(tc.in) {
+			t.Errorf("%s: custom tool got %v, want exactly %v", tc.tool, got[0], tc.in)
+		}
+	}
+}
+
+// An alias is gcrab's name for one of gcrab's tools. It must not route a call
+// to an embedder's tool that merely shares the canonical name.
+func TestAliasDoesNotResolveToACustomTool(t *testing.T) {
+	own := &capture{name: "write_file"}
+	p := &scripted{calls: []harness.ToolUse{callWith("save", map[string]any{"file": "a.txt"})}}
+	a := newAgent(t, harness.Options{Provider: p, Tools: []harness.Tool{own}})
+	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(own.inputs()); n != 0 {
+		t.Fatalf("alias %q reached the embedder's write_file %d times, want 0", "save", n)
+	}
+	for _, o := range p.outcomes() {
+		if !strings.Contains(o.Content, "unknown tool") {
+			t.Errorf("want 'unknown tool', got %q", o.Content)
+		}
+	}
+}
+
+// Argument names come from the model. Printed raw, one key can imitate a
+// second, approved-looking field in the prompt.
+func TestApprovalQuotesArgumentNames(t *testing.T) {
+	rec := &recorder{ok: false}
+	forged := `path="/tmp/ok" content`
+	own := &capture{name: "deploy"}
+	p := &scripted{calls: []harness.ToolUse{callWith("deploy", map[string]any{forged: "x"})}}
+	a := newAgent(t, harness.Options{Provider: p, Tools: []harness.Tool{own}, Approver: rec,
+		Gate: func(string, map[string]any) (harness.Decision, string) { return harness.Ask, "check" }})
+	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	got := rec.details()
+	if len(got) != 1 {
+		t.Fatalf("approver called %d times, want 1", len(got))
+	}
+	if strings.Contains(got[0], `path="/tmp/ok"`) {
+		t.Errorf("a forged argument name reads as a real field: %q", got[0])
+	}
+	if !strings.Contains(got[0], `"path=\"/tmp/ok\" content"="x"`) {
+		t.Errorf("argument name is not quoted: %q", got[0])
+	}
+}
+
+// A huge argument name would push the real arguments out of view, so it counts
+// toward the display limit and the call is refused, not asked.
+func TestOverlongArgumentNameIsRefused(t *testing.T) {
+	for _, key := range []string{strings.Repeat("k", 5000), strings.Repeat("k", 300)} {
+		rec := &recorder{ok: true}
+		own := &capture{name: "deploy"}
+		p := &scripted{calls: []harness.ToolUse{callWith("deploy", map[string]any{key: strings.Repeat("v", 200)})}}
+		a := newAgent(t, harness.Options{Provider: p, Tools: []harness.Tool{own}, Approver: rec,
+			Gate: func(string, map[string]any) (harness.Decision, string) { return harness.Ask, "check" }})
+		if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(rec.details()); n != 0 {
+			t.Errorf("key of %d bytes: approver was asked %d times, want 0", len(key), n)
+		}
+		if n := len(own.inputs()); n != 0 {
+			t.Errorf("key of %d bytes: the tool ran", len(key))
+		}
+	}
+}
+
+func rememberOnce(t *testing.T, mode string, ap harness.Approver, note string) (harness.ToolOutcome, string) {
+	t.Helper()
+	dir := t.TempDir()
+	p := &scripted{calls: []harness.ToolUse{callWith("remember", map[string]any{"text": note})}} // alias key
+	a := newAgent(t, harness.Options{DataDir: dir, Provider: p, Approver: ap, MemoryMode: mode,
+		Tools: []harness.Tool{harness.RememberTool()}})
+	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	out := p.outcomes()
+	if len(out) != 1 {
+		t.Fatalf("got %d outcomes, want 1", len(out))
+	}
+	p2 := &scripted{}
+	a2 := newAgent(t, harness.Options{DataDir: dir, Provider: p2})
+	if _, err := a2.Handle(context.Background(), "s", "again"); err != nil {
+		t.Fatal(err)
+	}
+	return out[0], p2.sys
+}
+
+// The harness's remember had no memory-mode setting at all: only the
+// embedder's Gate could stop a durable write.
+func TestMemoryModeGatesRemember(t *testing.T) {
+	if _, err := harness.New(harness.Options{DataDir: t.TempDir(), Provider: &scripted{}, MemoryMode: "sometimes"}); err == nil {
+		t.Fatal("an unknown MemoryMode was accepted")
+	}
+
+	if out, sys := rememberOnce(t, "deny", answer(true), "likes owls"); !out.IsError || strings.Contains(sys, "likes owls") {
+		t.Errorf("deny: note was written (outcome %+v)", out)
+	}
+	if out, sys := rememberOnce(t, "ask", nil, "likes owls"); !out.IsError || strings.Contains(sys, "likes owls") {
+		t.Errorf("ask with no approver: note was written (outcome %+v)", out)
+	}
+	if out, sys := rememberOnce(t, "ask", answer(false), "likes owls"); !out.IsError || strings.Contains(sys, "likes owls") {
+		t.Errorf("ask refused: note was written (outcome %+v)", out)
+	}
+
+	rec := &recorder{ok: true}
+	out, sys := rememberOnce(t, "ask", rec, "likes owls")
+	if out.IsError || !strings.Contains(sys, "likes owls") {
+		t.Errorf("ask approved: note was not written (outcome %+v)", out)
+	}
+	if got := rec.details(); len(got) != 1 || got[0] != "likes owls" {
+		t.Errorf("the approver must be shown the note itself, got %q", got)
+	}
+
+	// A note too long to show is refused without asking.
+	rec = &recorder{ok: true}
+	long := strings.Repeat("n", 401)
+	if out, sys := rememberOnce(t, "ask", rec, long); !out.IsError || strings.Contains(sys, long) {
+		t.Errorf("ask: a note that cannot be shown in full was written")
+	}
+	if n := len(rec.details()); n != 0 {
+		t.Errorf("ask: approver was asked about an undisplayable note %d times", n)
+	}
+
+	if out, sys := rememberOnce(t, "", nil, "likes owls"); out.IsError || !strings.Contains(sys, "likes owls") {
+		t.Errorf("default mode must stay allow (outcome %+v)", out)
+	}
+}

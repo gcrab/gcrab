@@ -112,6 +112,13 @@ type Options struct {
 	// MemoryNamespace shares one memory across sessions. Empty gives each
 	// session its own.
 	MemoryNamespace string
+	// MemoryMode governs RememberTool: "allow" (the default, also used for
+	// ""), "ask" or "deny". A note is re-injected into the system prompt of
+	// every later turn, so an embedder that wants a person to see each one
+	// sets "ask": the turn's Approver is shown the note itself, and a note
+	// too long to show in full is refused. This is independent of Gate, which
+	// still runs first.
+	MemoryMode string
 
 	// Limits are the spend caps. The zero value uses gcrab's default brake
 	// ($5 a day); set NoLimits to run with no caps.
@@ -156,8 +163,17 @@ func New(opts Options) (*Agent, error) {
 	}
 	cfg := config.Config{DataDir: opts.DataDir, Agent: agentCfg}
 
+	memMode := strings.ToLower(strings.TrimSpace(opts.MemoryMode))
+	switch memMode {
+	case "":
+		memMode = "allow"
+	case "allow", "ask", "deny":
+	default:
+		return nil, fmt.Errorf("harness: MemoryMode must be allow, ask or deny, got %q", opts.MemoryMode)
+	}
+
 	mem := memory.New(opts.DataDir, agentCfg.MemoryMaxBytes)
-	set, err := newToolSet(opts.Tools, opts.Gate, mem, agentCfg.MemoryMaxBytes)
+	set, err := newToolSet(opts.Tools, opts.Gate, mem, agentCfg.MemoryMaxBytes, memMode)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +255,7 @@ type toolSet struct {
 	gate  Gate
 }
 
-func newToolSet(list []Tool, gate Gate, mem *memory.Store, memMax int) (*toolSet, error) {
+func newToolSet(list []Tool, gate Gate, mem *memory.Store, memMax int, memMode string) (*toolSet, error) {
 	s := &toolSet{tools: map[string]Tool{}, gate: gate}
 	for i, t := range list {
 		if t == nil {
@@ -253,7 +269,7 @@ func newToolSet(list []Tool, gate Gate, mem *memory.Store, memMax int) (*toolSet
 			return nil, fmt.Errorf("harness: tool %q is listed twice", name)
 		}
 		if b, ok := t.(*builtin); ok {
-			b.bind(mem, memMax)
+			b.bind(mem, memMax, memMode)
 		}
 		s.order = append(s.order, name)
 		s.tools[name] = t
@@ -273,10 +289,14 @@ func (s *toolSet) RunWith(ctx context.Context, name string, input map[string]any
 	// Resolve the name before anything else. An EXACT allowlist match always
 	// wins, so an embedder's own tool called "run" or "note" is never captured
 	// by the shim's alias for exec or remember.
+	//
+	// An alias only ever resolves to one of gcrab's own builtins. The alias
+	// table describes gcrab's tools; an embedder's tool that happens to share
+	// a canonical name ("write_file") did not ask for "save" to reach it.
 	resolved := name
 	if _, ok := s.tools[resolved]; !ok {
 		if canon, _, _ := tools.NormalizeCall(name, input); canon != name {
-			if _, ok := s.tools[canon]; ok {
+			if _, ok := s.tools[canon].(*builtin); ok {
 				resolved = canon
 			}
 		}
@@ -294,7 +314,19 @@ func (s *toolSet) RunWith(ctx context.Context, name string, input map[string]any
 	// then watched the shim rewrite it into exactly the call the gate forbids.
 	// The gate and the approver must see what will RUN. NormalizeCall is
 	// idempotent, so the registry normalizing again on dispatch is a no-op.
-	_, input, shimmed := tools.NormalizeCall(resolved, input)
+	//
+	// Only gcrab's own builtins are normalized. The alias tables are keyed by
+	// tool NAME, so an embedder's tool called "remember" or "write_file" (or
+	// reached as "note"/"write") would otherwise have its arguments rewritten
+	// — text->note, file->path — into keys its author never defined. A custom
+	// tool receives exactly what the model sent, and so do its gate and
+	// approver.
+	shimmed := resolved != name
+	if _, ok := t.(*builtin); ok {
+		var rewrote bool
+		_, input, rewrote = tools.NormalizeCall(resolved, input)
+		shimmed = shimmed || rewrote
+	}
 
 	var gateMeta map[string]any
 	if s.gate != nil {
@@ -365,7 +397,8 @@ const maxApprovalValue = 400
 // describeCall renders a tool call for a human deciding whether to allow it,
 // and reports whether every argument could be shown in full.
 //
-// complete is false when any value exceeds maxApprovalValue. The caller must
+// complete is false when any argument (its name plus its value) exceeds
+// maxApprovalValue. The caller must
 // then REFUSE rather than ask: a value the operator cannot see is not a value
 // they can consent to, and abbreviating it to a prefix would be worse still —
 // a harmless-looking opening is not consent to the rest, and the tail is where
@@ -377,6 +410,12 @@ const maxApprovalValue = 400
 // written before the policy decision), so an operator can find the call with
 // `gcrab replay`, confirm the digest matches what they are looking at, and
 // decide deliberately — outside a prompt they are clicking through.
+//
+// Argument names come from the model just as values do, so they are quoted
+// and bounded the same way. Printed raw, a key such as
+// `path="/tmp/ok" content` would read as two approved-looking fields in the
+// prompt; quoted, it reads as the one odd key it is. A name's length counts
+// toward the limit, so a huge key cannot push the real arguments out of view.
 //
 // Keys are sorted so the same call always reads the same way.
 func describeCall(name string, input map[string]any, reason string) (string, bool) {
@@ -393,17 +432,24 @@ func describeCall(name string, input map[string]any, reason string) (string, boo
 		if !ok {
 			v = fmt.Sprintf("%v", input[k])
 		}
-		if len(v) > maxApprovalValue {
+		if len(k) > maxApprovalValue {
+			complete = false
+			sum := sha256.Sum256([]byte(k))
+			parts = append(parts, fmt.Sprintf("<argument name of %d bytes, too large to display; sha256:%x>",
+				len(k), sum[:8]))
+			continue
+		}
+		if len(k)+len(v) > maxApprovalValue {
 			complete = false
 			sum := sha256.Sum256([]byte(v))
-			parts = append(parts, fmt.Sprintf("%s=<%d bytes, too large to display; sha256:%x>",
+			parts = append(parts, fmt.Sprintf("%q=<%d bytes, too large to display; sha256:%x>",
 				k, len(v), sum[:8]))
 			continue
 		}
 		if ok {
-			parts = append(parts, fmt.Sprintf("%s=%q", k, v))
+			parts = append(parts, fmt.Sprintf("%q=%q", k, v))
 		} else {
-			parts = append(parts, fmt.Sprintf("%s=%s", k, v))
+			parts = append(parts, fmt.Sprintf("%q=%s", k, v))
 		}
 	}
 
