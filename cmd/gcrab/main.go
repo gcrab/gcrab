@@ -20,6 +20,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -300,6 +301,7 @@ func cmdMigrate() {
 	args := os.Args[2:]
 	from := migrate.Auto
 	dryRun, force := false, false
+	history, includeResets := false, false
 	var srcDir string
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -324,6 +326,10 @@ func cmdMigrate() {
 			dryRun = true
 		case "--force":
 			force = true
+		case "--history":
+			history = true
+		case "--include-reset-archives":
+			includeResets = true
 		default:
 			if strings.HasPrefix(args[i], "-") {
 				fmt.Fprintln(os.Stderr, "migrate: unknown flag", args[i])
@@ -333,7 +339,7 @@ func cmdMigrate() {
 		}
 	}
 	if srcDir == "" {
-		fmt.Fprintln(os.Stderr, "usage: gcrab migrate <dir> [--from auto|openclaw|hermes] [--dry-run] [--force]")
+		fmt.Fprintln(os.Stderr, "usage: gcrab migrate <dir> [--from auto|openclaw|hermes] [--dry-run] [--force] [--history [--include-reset-archives]]")
 		os.Exit(2)
 	}
 
@@ -381,6 +387,45 @@ func cmdMigrate() {
 			fmt.Printf("seeded memory → %s\n", store.Path(memory.DefaultNamespace))
 		}
 	}
+	// Chat history is opt-in. It is the slowest and largest part of an import,
+	// it is the part gcrab can least faithfully represent (OpenClaw's parentId
+	// tree versus gcrab's linear log), and nobody should discover thousands of
+	// backfilled sessions because they ran a config import.
+	if history {
+		hrep, err := migrate.ImportHistory(srcDir, cfg.DataDir, migrate.HistoryOptions{
+			IncludeResetArchives: includeResets,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "migrate: importing history:", err)
+		}
+		fmt.Printf("\nhistory: %d session file(s) found, %d session(s) written, %d of %d record(s) imported\n",
+			hrep.SessionFiles, hrep.Sessions, hrep.Imported, hrep.Records)
+		if hrep.Branches > 0 {
+			fmt.Printf("  %d branch point(s) in the parentId tree; %d record(s) on discarded branches\n",
+				hrep.Branches, hrep.BranchDropped)
+		}
+		if hrep.Orphans > 0 {
+			fmt.Printf("  %d record(s) whose parent was not in the same file (kept, treated as roots)\n", hrep.Orphans)
+		}
+		if hrep.ResetArchives > 0 {
+			fmt.Printf("  %d .reset. archive(s) found, %d imported\n", hrep.ResetArchives, hrep.ResetImported)
+		}
+		if len(hrep.SkippedRecords) > 0 {
+			kinds := make([]string, 0, len(hrep.SkippedRecords))
+			for k, n := range hrep.SkippedRecords {
+				kinds = append(kinds, fmt.Sprintf("%s x%d", k, n))
+			}
+			sort.Strings(kinds)
+			fmt.Printf("  record types with no gcrab equivalent, not imported: %s\n", strings.Join(kinds, ", "))
+		}
+		for _, n := range hrep.Notes {
+			fmt.Printf("  • %s\n", n)
+		}
+		fmt.Println("  imported events are marked imported=true; a backfilled hash chain attests to the import, not to the original conversation.")
+	} else {
+		fmt.Println("\nchat history was NOT imported (pass --history to take it).")
+	}
+
 	fmt.Println("\nnext: set any secrets listed above, then run `gcrab doctor`.")
 }
 

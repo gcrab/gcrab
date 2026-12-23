@@ -59,9 +59,14 @@ type scavenged struct {
 	env map[string]string
 	// memory is concatenated markdown from MEMORY.md / USER.md / memory*.md.
 	memory string
-	// prompt is the first system-prompt / persona file body found.
-	prompt    string
-	promptSrc string
+	// prompt is the best-RANKED system-prompt / persona file body found.
+	prompt     string
+	promptSrc  string
+	promptRank int
+	// memFiles counts the memory files concatenated into memory, and
+	// memRedactions records credential-shaped strings removed from them.
+	memFiles      int
+	memRedactions map[string]int
 	// files counts what was read (for the report).
 	files int
 }
@@ -125,9 +130,24 @@ func Import(srcDir string, want Source, base config.Config) (config.Config, stri
 	// --- memory ---
 	mem := strings.TrimSpace(sc.memory)
 	if mem != "" {
-		rep.mapped(fmt.Sprintf("memory ← %d bytes of MEMORY.md/USER.md (default namespace)", len(mem)))
+		rep.mapped(fmt.Sprintf("memory ← %d bytes from %d file(s) (default namespace)", len(mem), sc.memFiles))
+		if cap := base.Agent.MemoryMaxBytes; cap > 0 && len(mem) > cap {
+			rep.skip(fmt.Sprintf("memory is %d bytes but agent.memory_max_bytes is %d — %d bytes WILL BE TRUNCATED on seed. Raise the cap before importing, or most of this history is lost.",
+				len(mem), cap, len(mem)-cap))
+		}
 	} else {
-		rep.skip("memory — no MEMORY.md/USER.md found")
+		rep.skip("memory — none found")
+	}
+	if len(sc.memRedactions) > 0 {
+		kinds := make([]string, 0, len(sc.memRedactions))
+		total := 0
+		for k, n := range sc.memRedactions {
+			kinds = append(kinds, fmt.Sprintf("%s x%d", k, n))
+			total += n
+		}
+		sort.Strings(kinds)
+		rep.secret(fmt.Sprintf("%d credential-shaped string(s) were REDACTED from imported memory (%s). The values were not copied into the config, the memory, or this report. Treat them as compromised and rotate them.",
+			total, strings.Join(kinds, ", ")))
 	}
 
 	rep.mapped(fmt.Sprintf("(scanned %d config files)", sc.files))
@@ -269,7 +289,7 @@ func scavenge(root string) (*scavenged, error) {
 		case ext == ".yaml" || ext == ".yml":
 			sc.readYAMLish(path)
 			sc.files++
-		case isMemoryFile(name):
+		case isMemoryPath(path, name):
 			sc.readMemory(path)
 			sc.files++
 		case isPromptFile(name):
@@ -281,16 +301,47 @@ func scavenge(root string) (*scavenged, error) {
 	return sc, err
 }
 
-func isMemoryFile(name string) bool {
-	return name == "memory.md" || name == "user.md" || (strings.HasPrefix(name, "memory") && strings.HasSuffix(name, ".md"))
+// isMemoryPath decides whether a file is memory CONTENT.
+//
+// Name matching alone missed almost all of it. On a real install, 109 of 129
+// memory files were dated or topic-named markdown sitting INSIDE a directory
+// called memory/ ("2026-03-20.md", "2026-02-08-playbook.md"); only the 20
+// literal MEMORY.md files matched. The directory is the signal, not the name.
+func isMemoryPath(path, name string) bool {
+	if name == "memory.md" || name == "user.md" ||
+		(strings.HasPrefix(name, "memory") && strings.HasSuffix(name, ".md")) {
+		return true
+	}
+	return strings.HasSuffix(name, ".md") &&
+		strings.EqualFold(filepath.Base(filepath.Dir(path)), "memory")
+}
+
+// promptFileRank orders persona/system-prompt files by how directly they
+// describe WHO the agent is. Lower wins.
+//
+// SOUL.md is OpenClaw's persona convention and was previously not recognised
+// at all, so every SOUL.md on an install was silently skipped and the import
+// reported "system prompt / persona — none found". It ranks first: an agent's
+// soul file is its identity, while AGENTS.md and TOOLS.md describe how it
+// operates.
+//
+// The rank also replaces "whichever file the directory walk reached first",
+// which made the result depend on filesystem order when an install had both.
+var promptFileRank = map[string]int{
+	"soul.md":           0,
+	"persona.md":        1,
+	"character.md":      2,
+	"system.md":         3,
+	"system_prompt.txt": 4,
+	"agents.md":         5,
+	"agent.md":          6,
+	"prompt.md":         7,
+	"instructions.md":   8,
 }
 
 func isPromptFile(name string) bool {
-	switch name {
-	case "system.md", "agents.md", "agent.md", "persona.md", "system_prompt.txt", "prompt.md", "instructions.md":
-		return true
-	}
-	return false
+	_, ok := promptFileRank[name]
+	return ok
 }
 
 func (sc *scavenged) readJSON(path string) {
@@ -392,15 +443,35 @@ func (sc *scavenged) readMemory(path string) {
 	if body == "" {
 		return
 	}
+	// Memory is injected into the system prompt on EVERY turn, so a credential
+	// sitting in a memory file is handed to the model on every request. Found
+	// on a real install: live-looking Telegram bot tokens in three files.
+	// Importing them as-is would copy the credential into a second system and
+	// a second prompt surface.
+	body, found := redactCredentials(body)
+	for kind, n := range found {
+		if sc.memRedactions == nil {
+			sc.memRedactions = map[string]int{}
+		}
+		sc.memRedactions[kind] += n
+	}
+	sc.memFiles++
 	if sc.memory != "" {
 		sc.memory += "\n\n"
 	}
 	sc.memory += fmt.Sprintf("<!-- imported from %s -->\n%s", filepath.Base(path), body)
 }
 
+// readPrompt keeps the best-RANKED prompt file rather than the first one the
+// walk happened to reach, so an install carrying both SOUL.md and AGENTS.md
+// maps its persona deterministically instead of by directory order.
 func (sc *scavenged) readPrompt(path, display string) {
-	if sc.prompt != "" {
-		return // first prompt file wins
+	rank, ok := promptFileRank[strings.ToLower(filepath.Base(path))]
+	if !ok {
+		return
+	}
+	if sc.prompt != "" && rank >= sc.promptRank {
+		return
 	}
 	b, err := readCapped(path)
 	if err != nil {
@@ -409,6 +480,7 @@ func (sc *scavenged) readPrompt(path, display string) {
 	if body := strings.TrimSpace(string(b)); body != "" {
 		sc.prompt = body
 		sc.promptSrc = display
+		sc.promptRank = rank
 	}
 }
 

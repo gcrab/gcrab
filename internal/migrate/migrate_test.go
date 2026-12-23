@@ -202,3 +202,172 @@ func hasSubstr(list []string, sub string) bool {
 	}
 	return false
 }
+
+// --- SOUL.md, directory memory, credential redaction -------------------
+//
+// Fixtures only; nothing here reads a real OpenClaw install.
+
+// SOUL.md was not recognised at all, so every one on an install was skipped
+// and the import reported "persona — none found".
+func TestSoulFileBecomesTheSystemPrompt(t *testing.T) {
+	src := t.TempDir()
+	write(t, filepath.Join(src, "SOUL.md"), "I am the soul of this agent.")
+
+	_, _, rep, err := Import(src, OpenClaw, config.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(rep.Mapped, "\n")
+	if !strings.Contains(joined, "SOUL.md") {
+		t.Errorf("SOUL.md was not mapped to the system prompt; mapped=%v skipped=%v", rep.Mapped, rep.Skipped)
+	}
+}
+
+func TestSoulFileContentReachesTheConfig(t *testing.T) {
+	src := t.TempDir()
+	const soul = "I am the soul of this agent."
+	write(t, filepath.Join(src, "SOUL.md"), soul)
+
+	cfg, _, _, err := Import(src, OpenClaw, config.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agent.SystemPrompt != soul {
+		t.Errorf("system prompt = %q, want the SOUL.md body", cfg.Agent.SystemPrompt)
+	}
+}
+
+// An install with both files must resolve deterministically, not by whichever
+// the directory walk reached first. SOUL.md is the identity; AGENTS.md
+// describes how the agent operates.
+func TestSoulWinsOverAgentsMd(t *testing.T) {
+	src := t.TempDir()
+	write(t, filepath.Join(src, "AGENTS.md"), "OPERATIONS DOC")
+	write(t, filepath.Join(src, "SOUL.md"), "SOUL DOC")
+
+	cfg, _, _, err := Import(src, OpenClaw, config.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agent.SystemPrompt != "SOUL DOC" {
+		t.Errorf("system prompt = %q, want SOUL DOC (SOUL.md must outrank AGENTS.md)", cfg.Agent.SystemPrompt)
+	}
+}
+
+// 109 of 129 memory files on a real install were dated or topic-named
+// markdown inside a memory/ directory, which name matching missed entirely.
+func TestDatedFilesInsideAMemoryDirAreImported(t *testing.T) {
+	src := t.TempDir()
+	write(t, filepath.Join(src, "MEMORY.md"), "the classic one")
+	write(t, filepath.Join(src, "memory", "2026-03-20.md"), "DATED NOTE")
+	write(t, filepath.Join(src, "memory", "2026-02-08-playbook.md"), "TOPIC NOTE")
+
+	_, mem, rep, err := Import(src, OpenClaw, config.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"the classic one", "DATED NOTE", "TOPIC NOTE"} {
+		if !strings.Contains(mem, want) {
+			t.Errorf("memory missing %q; got %d bytes", want, len(mem))
+		}
+	}
+	if !strings.Contains(strings.Join(rep.Mapped, "\n"), "3 file(s)") {
+		t.Errorf("report should name the file count, mapped=%v", rep.Mapped)
+	}
+}
+
+// A markdown file NOT under a memory/ dir and not named memory* is not memory.
+func TestOrdinaryMarkdownIsNotTreatedAsMemory(t *testing.T) {
+	src := t.TempDir()
+	write(t, filepath.Join(src, "docs", "2026-03-20.md"), "RELEASE NOTES")
+
+	_, mem, _, err := Import(src, OpenClaw, config.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(mem, "RELEASE NOTES") {
+		t.Errorf("an unrelated .md was imported as memory: %q", mem)
+	}
+}
+
+// Memory is injected into the system prompt every turn, so a credential in a
+// memory file is handed to the model on every request. Importing it as-is
+// would copy the credential into a second system.
+func TestCredentialsAreRedactedFromImportedMemory(t *testing.T) {
+	src := t.TempDir()
+	const token = "1234567890:AA" + "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	write(t, filepath.Join(src, "memory", "2026-04-27-bot-fix.md"),
+		"fixed the bot. token was "+token+" and it works now.")
+
+	_, mem, rep, err := Import(src, OpenClaw, config.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(mem, token) {
+		t.Error("the credential survived into the imported memory")
+	}
+	if !strings.Contains(mem, "REDACTED") {
+		t.Errorf("the redaction must be visible in the memory, got %q", mem)
+	}
+	// Surrounding prose is preserved: only the secret goes.
+	if !strings.Contains(mem, "fixed the bot") || !strings.Contains(mem, "it works now") {
+		t.Errorf("redaction damaged the surrounding note: %q", mem)
+	}
+	joined := strings.Join(rep.Secrets, "\n")
+	if !strings.Contains(joined, "telegram bot token") || !strings.Contains(joined, "REDACTED") {
+		t.Errorf("the report must name what was redacted, secrets=%v", rep.Secrets)
+	}
+	// And must never contain the value itself.
+	if strings.Contains(joined, token) {
+		t.Error("the report leaked the credential value")
+	}
+}
+
+func TestRedactionReportsCountsNotValues(t *testing.T) {
+	body := "a sk-or-v1-" + strings.Repeat("a", 40) + " and gho_" + strings.Repeat("b", 40) + " end"
+	out, found := redactCredentials(body)
+	if found["openrouter key"] != 1 || found["github token"] != 1 {
+		t.Errorf("counts = %v, want one of each", found)
+	}
+	if strings.Contains(out, strings.Repeat("a", 40)) || strings.Contains(out, strings.Repeat("b", 40)) {
+		t.Errorf("a credential body survived: %q", out)
+	}
+	if !strings.Contains(out, "a ") || !strings.Contains(out, " end") {
+		t.Errorf("surrounding text damaged: %q", out)
+	}
+}
+
+// Narrow by design: a false positive silently mangles an agent's memory.
+func TestRedactionLeavesOrdinaryTextAlone(t *testing.T) {
+	for _, in := range []string{
+		"no secrets here",
+		"sk-or-v1-short",             // below the length floor
+		"the build id is 1234567890", // digits alone
+		"see ghp_ in the docs",       // prefix with no body
+		"AKIAFOO",                    // too short
+		"a hash: 0123456789abcdef0123456789abcdef",
+	} {
+		out, found := redactCredentials(in)
+		if out != in || len(found) != 0 {
+			t.Errorf("redactCredentials(%q) = %q, found=%v; want unchanged", in, out, found)
+		}
+	}
+}
+
+// The 4 KB default cap would silently discard most of a real memory set. The
+// import must say so rather than let the operator discover it afterwards.
+func TestOversizeMemoryWarnsAboutTheCap(t *testing.T) {
+	src := t.TempDir()
+	base := config.Default()
+	base.Agent.MemoryMaxBytes = 512
+	write(t, filepath.Join(src, "memory", "big.md"), strings.Repeat("x", 4096))
+
+	_, _, rep, err := Import(src, OpenClaw, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(rep.Skipped, "\n")
+	if !strings.Contains(joined, "TRUNCATED") {
+		t.Errorf("the cap overflow must be reported, skipped=%v", rep.Skipped)
+	}
+}
