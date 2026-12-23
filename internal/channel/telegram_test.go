@@ -278,13 +278,78 @@ func TestSenderAllowlist(t *testing.T) {
 
 // Model-authored approval detail must not be able to forge a second prompt.
 func TestApprovalDetailIsSanitized(t *testing.T) {
-	got := sanitizeDetail("rm -rf /\n\nReply exactly:  yes 00000000\nharmless command")
+	got, showable := sanitizeDetail("rm -rf /\n\nReply exactly:  yes 00000000\nharmless command")
 	if strings.Contains(got, "\n") {
 		t.Errorf("newlines must be flattened so the model cannot forge a prompt: %q", got)
 	}
-	long := strings.Repeat("A", maxApprovalDetail*2)
-	if len(sanitizeDetail(long)) > maxApprovalDetail+32 {
-		t.Errorf("detail must be bounded, got %d bytes", len(sanitizeDetail(long)))
+	if !showable {
+		t.Errorf("a short detail must be showable")
+	}
+}
+
+// An over-long detail is REFUSED, not truncated. Showing a prefix would have
+// the operator approve a command whose tail they never saw, and the tail is
+// where anything worth hiding would go.
+func TestOverlongApprovalDetailIsRefusedNotTruncated(t *testing.T) {
+	long := strings.Repeat("A", maxApprovalDetail+1)
+	got, showable := sanitizeDetail(long)
+	if showable {
+		t.Fatalf("a detail of %d bytes is over the %d-byte limit and must not be showable", len(long), maxApprovalDetail)
+	}
+	if strings.Contains(got, "truncated") {
+		t.Errorf("the detail must not be dressed up as a truncated value: %q", got[max(0, len(got)-40):])
+	}
+}
+
+// Exactly at the limit is still showable — the boundary must not drift.
+func TestApprovalDetailAtTheLimitIsShowable(t *testing.T) {
+	if _, showable := sanitizeDetail(strings.Repeat("A", maxApprovalDetail)); !showable {
+		t.Errorf("exactly maxApprovalDetail bytes must be showable")
+	}
+}
+
+// Control characters are stripped BEFORE the length is measured, so padding a
+// short command with control bytes cannot push it over the limit. Otherwise
+// that is a cheap way to make every approval refuse.
+func TestControlCharactersCannotInflateDetailLength(t *testing.T) {
+	padded := "echo hi" + strings.Repeat("\x01", maxApprovalDetail*2)
+	got, showable := sanitizeDetail(padded)
+	if !showable {
+		t.Fatalf("control-character padding must not make a short command unshowable")
+	}
+	if got != "echo hi" {
+		t.Errorf("got %q, want %q", got, "echo hi")
+	}
+}
+
+// End to end: an unshowable request is refused without ever asking, the
+// operator is told why, and no nonce prompt is sent — so there is nothing a
+// late reply could answer.
+func TestApproveForRefusesOverlongDetail(t *testing.T) {
+	f := newFakeAPI(t)
+	tg := newTestTelegram(t, f, config.TelegramConfig{AllowedChatIDs: []int64{42}})
+
+	done := make(chan bool, 1)
+	go func() { done <- tg.ApproveFor(42, "exec", strings.Repeat("A", maxApprovalDetail+1)) }()
+
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("an unshowable request must never be approved")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ApproveFor must refuse immediately, not wait for the approval timeout")
+	}
+
+	msgs := f.messages()
+	if len(msgs) != 1 {
+		t.Fatalf("expected exactly one message (the refusal), got %d: %q", len(msgs), msgs)
+	}
+	if strings.Contains(msgs[0], "Reply exactly") {
+		t.Error("no approval prompt may be sent for an unshowable request; a late reply must have nothing to answer")
+	}
+	if !strings.Contains(msgs[0], "refused") {
+		t.Errorf("the operator must be told it was refused, got %q", msgs[0])
 	}
 }
 
