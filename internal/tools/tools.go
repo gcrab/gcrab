@@ -168,7 +168,7 @@ func (r *Registry) dispatch(ctx context.Context, name string, input map[string]a
 		if err != nil {
 			return argErr(err)
 		}
-		return r.remember(memNS, note)
+		return r.remember(memNS, note, ap)
 	default:
 		return Result{Content: "unknown tool: " + name, IsError: true}
 	}
@@ -418,14 +418,41 @@ func (r *Registry) writeFile(rel, content string) Result {
 	return Result{Content: fmt.Sprintf("wrote %d bytes to %s", len(content), rel)}
 }
 
-func (r *Registry) remember(ns, note string) Result {
+// remember appends a note to the namespace's memory, subject to
+// policy.memory_mode.
+//
+// The gate exists because memory is the model's only durable write channel: a
+// note is re-injected into the system prompt of every later turn in this
+// namespace, so one write made under a prompt injection outlives the content
+// that caused it. The approval detail is the note itself, so an operator in
+// ask mode sees exactly what would be persisted.
+func (r *Registry) remember(ns, note string, ap policy.Approver) Result {
 	if strings.TrimSpace(note) == "" {
 		return Result{Content: "remember: empty note", IsError: true}
 	}
-	if err := r.mem.Append(ns, note); err != nil {
-		return Result{Content: "remember: " + err.Error(), IsError: true}
+
+	decision, reason := r.pol.CheckMemory()
+	meta := map[string]any{"decision": string(decision), "reason": reason}
+	switch decision {
+	case policy.Deny:
+		return Result{Content: "remember: denied by policy.", IsError: true, Meta: meta}
+	case policy.Ask:
+		if ap == nil {
+			meta["decision"] = "denied_no_approver"
+			meta["reason"] = "memory_mode=ask but no operator approval channel is available"
+			return Result{Content: "remember: requires operator approval, but no approval channel is available.", IsError: true, Meta: meta}
+		}
+		if !ap.Approve("remember", note) {
+			meta["decision"] = "denied_by_operator"
+			return Result{Content: "remember: not approved by the operator.", IsError: true, Meta: meta}
+		}
+		meta["decision"] = "approved_by_operator"
 	}
-	return Result{Content: "noted."}
+
+	if err := r.mem.Append(ns, note); err != nil {
+		return Result{Content: "remember: " + err.Error(), IsError: true, Meta: meta}
+	}
+	return Result{Content: "noted.", Meta: meta}
 }
 
 // truncateUTF8 cuts s to at most n bytes WITHOUT splitting a rune, then appends
