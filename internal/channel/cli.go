@@ -42,8 +42,18 @@ func (c *CLI) Attach(k *kernel.Kernel) {
 // command that same paste triggered. Buffered input is now discarded before
 // the question is asked, and the answer must be typed after it.
 func (c *CLI) Approve(action, detail string) bool {
+	safe, showable := sanitizeDetail(detail)
+	if !showable {
+		// Same rule as the Telegram prompt: a request too long to display in
+		// full is refused, not shortened. Approving a command whose tail you
+		// cannot see is not consent, and the tail is where anything worth
+		// hiding would go.
+		fmt.Printf("\n⛔ approval refused automatically — %s:\n    the request is %d bytes, over the %d-byte prompt limit, so it cannot be shown in full.\n    gcrab will not ask you to approve what it cannot show you. See `gcrab replay` for the full request.\n",
+			action, len(safe), maxApprovalDetail)
+		return false
+	}
 	c.drainBuffered()
-	fmt.Printf("\n⚠ approval needed — %s:\n    %s\n  allow? [y/N] ", action, sanitizeDetail(detail))
+	fmt.Printf("\n⚠ approval needed — %s:\n    %s\n  allow? [y/N] ", action, safe)
 	line, err := c.in.ReadString('\n')
 	if err != nil {
 		return false // EOF or error: deny, never default-allow

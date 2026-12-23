@@ -218,6 +218,22 @@ func (t *Telegram) ApproveFor(chatID int64, action, detail string) bool {
 	if chatID == 0 {
 		return false // no chat context — fail closed
 	}
+
+	// The detail is model-authored: flatten it so it cannot forge a second,
+	// benign-looking prompt inside this one, and refuse outright if it is too
+	// long to show in full. Checked before any pending state is created, so an
+	// unshowable request never occupies a nonce.
+	safe, showable := sanitizeDetail(detail)
+	if !showable {
+		log.Printf("telegram: approval for %q auto-refused: detail is %d bytes, over the %d-byte prompt limit", action, len(safe), maxApprovalDetail)
+		sendCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		_ = t.send(sendCtx, chatID, fmt.Sprintf(
+			"\u26d4 approval refused automatically \u2014 %s\n\nThe request is %d bytes, over the %d-byte limit for an approval prompt, so it cannot be shown to you in full.\n\ngcrab refuses instead of showing you a shortened version: approving a command whose tail you cannot see is not consent. The full request is in the event log \u2014 see `gcrab replay`.",
+			action, len(safe), maxApprovalDetail))
+		cancel()
+		return false
+	}
+
 	nonce := newNonce()
 	a := &approval{chatID: chatID, ch: make(chan bool, 1)}
 
@@ -234,9 +250,6 @@ func (t *Telegram) ApproveFor(chatID int64, action, detail string) bool {
 		t.mu.Unlock()
 	}()
 
-	// The detail is model-authored: bound it and strip formatting so it cannot
-	// forge a second, benign-looking prompt inside this one.
-	safe := sanitizeDetail(detail)
 	sendCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	err := t.send(sendCtx, chatID, fmt.Sprintf(
 		"⚠ approval needed — %s\n\n%s\n\nReply exactly:  yes %s\n(expires in 2 minutes; anything else denies)",
@@ -256,9 +269,19 @@ func (t *Telegram) ApproveFor(chatID int64, action, detail string) bool {
 	}
 }
 
-// sanitizeDetail bounds and flattens model-authored text used in an operator
-// prompt.
-func sanitizeDetail(s string) string {
+// sanitizeDetail flattens model-authored text used in an operator prompt and
+// reports whether it can be shown in full.
+//
+// ok is false when the flattened text is over maxApprovalDetail. It used to be
+// truncated instead, which put the operator in the position of approving a
+// command whose tail they could not see — and the tail is exactly where a
+// model with something to hide would put it. A prefix that reads as harmless
+// is not consent to the whole, so the caller refuses.
+//
+// Control characters are stripped FIRST and the length is measured after, so
+// padding the text with control bytes cannot push a short command over the
+// limit (which would otherwise be a cheap way to make approvals unusable).
+func sanitizeDetail(s string) (string, bool) {
 	s = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\t' {
 			return ' '
@@ -268,14 +291,7 @@ func sanitizeDetail(s string) string {
 		}
 		return r
 	}, s)
-	if len(s) > maxApprovalDetail {
-		cut := maxApprovalDetail
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		s = s[:cut] + " […truncated]"
-	}
-	return s
+	return s, len(s) <= maxApprovalDetail
 }
 
 // answerApproval routes a reply of the form "yes <nonce>" / "no <nonce>" to the
