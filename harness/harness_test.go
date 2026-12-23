@@ -440,13 +440,14 @@ func TestApproverIsShownTheArguments(t *testing.T) {
 	}
 }
 
-// A value too large to display is reported as its size and NOT shown. It is
-// deliberately not abbreviated to a prefix: a harmless-looking opening is not
-// consent to the rest.
-func TestApproverIsToldWhenAValueIsTooLargeToShow(t *testing.T) {
+// Superseded by TestYesCannotApproveContentTheOperatorNeverSaw: a call with a
+// value too large to display is no longer ASKED about at all, so there is no
+// approval prompt to inspect. What remains testable here is that the operator
+// is not quietly shown a prefix of the value in the refusal either.
+func TestRefusalDoesNotLeakAPrefixOfTheWithheldValue(t *testing.T) {
 	ws := t.TempDir()
-	rec := &recorder{ok: false}
-	body := strings.Repeat("A", 5000) + "rm -rf /"
+	rec := &recorder{ok: true}
+	body := strings.Repeat("A", 5000)
 	p := &scripted{calls: []harness.ToolUse{callWith("write_file", map[string]any{
 		"path": "big.txt", "content": body,
 	})}}
@@ -457,20 +458,16 @@ func TestApproverIsToldWhenAValueIsTooLargeToShow(t *testing.T) {
 	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
 		t.Fatal(err)
 	}
-
-	got := rec.details()[0]
-	if !strings.Contains(got, "not shown") {
-		t.Errorf("the operator must be told the value is withheld, got %q", got)
-	}
-	if !strings.Contains(got, "5008 bytes") {
-		t.Errorf("the operator must be told how large it is, got %q", got)
+	var got string
+	for _, o := range p.outcomes() {
+		got = o.Content
 	}
 	if strings.Contains(got, "AAAAAAAAAA") {
-		t.Errorf("a prefix of the value must not be shown as if it were the value: %q", got)
+		t.Errorf("a prefix of the withheld value appears in the refusal: %q", got)
 	}
-	// The path is small, so it is still shown in full.
+	// The small value is still named in full, so the operator knows which call.
 	if !strings.Contains(got, "big.txt") {
-		t.Errorf("small values must still be shown, got %q", got)
+		t.Errorf("the refusal should still identify the call, got %q", got)
 	}
 }
 
@@ -497,5 +494,80 @@ func TestApprovalDetailIsDeterministic(t *testing.T) {
 		if d != details[0] {
 			t.Fatalf("run %d rendered %q, run 0 rendered %q", i, d, details[0])
 		}
+	}
+}
+
+// A yes must not be able to approve content the operator never saw. Rendering
+// an over-large value as "<N bytes, not shown>" and then asking anyway puts
+// the burden on the operator to notice the words "not shown" — which is not a
+// safeguard. PR #22 already refuses rather than showing an approval prompt
+// that cannot be shown in full; the harness gate must follow the same rule.
+func TestYesCannotApproveContentTheOperatorNeverSaw(t *testing.T) {
+	ws := t.TempDir()
+	rec := &recorder{ok: true} // an operator who says yes to everything
+	body := strings.Repeat("A", 5000) + "; rm -rf /"
+	p := &scripted{calls: []harness.ToolUse{callWith("write_file", map[string]any{
+		"path": "big.txt", "content": body,
+	})}}
+	a := newAgent(t, harness.Options{
+		Provider: p, Tools: []harness.Tool{harness.WriteFileTool(ws)}, Approver: rec,
+		Gate: func(string, map[string]any) (harness.Decision, string) { return harness.Ask, "check" },
+	})
+	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(filepath.Join(ws, "big.txt")); err == nil {
+		t.Error("a blanket yes approved 5000 bytes the operator was never shown; the call must be refused instead of asked")
+	}
+	if n := len(rec.details()); n != 0 {
+		t.Errorf("the approver was asked %d time(s) about a call that cannot be displayed in full; it must not be asked at all: %q", n, rec.details())
+	}
+}
+
+// The refusal has to tell the operator enough to act on it out of band.
+func TestUndisplayableCallIsRefusedWithEnoughToVerify(t *testing.T) {
+	ws := t.TempDir()
+	rec := &recorder{ok: true}
+	p := &scripted{calls: []harness.ToolUse{callWith("write_file", map[string]any{
+		"path": "big.txt", "content": strings.Repeat("A", 5000),
+	})}}
+	a := newAgent(t, harness.Options{
+		Provider: p, Tools: []harness.Tool{harness.WriteFileTool(ws)}, Approver: rec,
+		Gate: func(string, map[string]any) (harness.Decision, string) { return harness.Ask, "check" },
+	})
+	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	for _, o := range p.outcomes() {
+		got = o.Content
+	}
+	for _, want := range []string{"content", "5000", "sha256"} {
+		if !strings.Contains(strings.ToLower(got), strings.ToLower(want)) {
+			t.Errorf("refusal %q is missing %q — the operator needs the argument, its size and a digest to check it against the event log", got, want)
+		}
+	}
+}
+
+// Small values are unaffected: an approvable call is still approvable.
+func TestDisplayableCallIsStillApprovable(t *testing.T) {
+	ws := t.TempDir()
+	rec := &recorder{ok: true}
+	p := &scripted{calls: []harness.ToolUse{callWith("write_file", map[string]any{
+		"path": "small.txt", "content": "short enough to read",
+	})}}
+	a := newAgent(t, harness.Options{
+		Provider: p, Tools: []harness.Tool{harness.WriteFileTool(ws)}, Approver: rec,
+		Gate: func(string, map[string]any) (harness.Decision, string) { return harness.Ask, "check" },
+	})
+	if _, err := a.Handle(context.Background(), "s", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.details()) != 1 {
+		t.Fatalf("approver should have been asked once, was asked %d times", len(rec.details()))
+	}
+	if _, err := os.Stat(filepath.Join(ws, "small.txt")); err != nil {
+		t.Errorf("an approved, fully-displayed call should run: %v", err)
 	}
 }

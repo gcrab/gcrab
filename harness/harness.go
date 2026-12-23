@@ -20,6 +20,7 @@ package harness
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sort"
@@ -305,7 +306,19 @@ func (s *toolSet) RunWith(ctx context.Context, name string, input map[string]any
 			// The approver is given the arguments, not just the tool name and
 			// the gate's own reason. "Approve write_file?" is not a question
 			// anyone can answer: the path and the content are the decision.
-			if ap == nil || !ap.Approve(resolved, describeCall(resolved, input, reason)) {
+			//
+			// If any argument is too large to show in full, the call is
+			// REFUSED rather than asked. Rendering it as "<N bytes, not
+			// shown>" and asking anyway makes a yes approve content the
+			// operator never saw, and puts the burden on them to notice three
+			// words in a prompt they are clicking through. gcrab does not ask
+			// a question it cannot show the basis for.
+			detail, complete := describeCall(resolved, input, reason)
+			if !complete {
+				return tools.Result{Content: resolved + ": refused — " + detail, IsError: true,
+					Meta: map[string]any{"decision": "ask_refused_undisplayable", "reason": reason}}
+			}
+			if ap == nil || !ap.Approve(resolved, detail) {
 				return tools.Result{Content: resolved + ": not approved", IsError: true,
 					Meta: map[string]any{"decision": "ask_refused", "reason": reason}}
 			}
@@ -349,38 +362,48 @@ func memNSFrom(ctx context.Context) string {
 // maxApprovalValue bounds one rendered argument value in an approval prompt.
 const maxApprovalValue = 400
 
-// describeCall renders a tool call for a human deciding whether to allow it.
+// describeCall renders a tool call for a human deciding whether to allow it,
+// and reports whether every argument could be shown in full.
 //
-// A value too large to show is reported as its size and NOT shown. It is
-// deliberately not abbreviated to a prefix: a harmless-looking opening is not
-// consent to the rest, and the tail is where anything worth hiding would go.
-// Saying "4096 bytes, not shown" tells the operator plainly that they are
-// being asked to decide without seeing it, which is a thing they can refuse.
+// complete is false when any value exceeds maxApprovalValue. The caller must
+// then REFUSE rather than ask: a value the operator cannot see is not a value
+// they can consent to, and abbreviating it to a prefix would be worse still —
+// a harmless-looking opening is not consent to the rest, and the tail is where
+// anything worth hiding would go.
+//
+// When a value is withheld, its size and a SHA-256 prefix are given instead.
+// That is what makes the refusal actionable rather than merely obstructive:
+// the full arguments are already in the event log (the tool_call record is
+// written before the policy decision), so an operator can find the call with
+// `gcrab replay`, confirm the digest matches what they are looking at, and
+// decide deliberately — outside a prompt they are clicking through.
 //
 // Keys are sorted so the same call always reads the same way.
-func describeCall(name string, input map[string]any, reason string) string {
+func describeCall(name string, input map[string]any, reason string) (string, bool) {
 	keys := make([]string, 0, len(input))
 	for k := range input {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 
+	complete := true
 	parts := make([]string, 0, len(keys))
 	for _, k := range keys {
-		switch v := input[k].(type) {
-		case string:
-			if len(v) > maxApprovalValue {
-				parts = append(parts, fmt.Sprintf("%s=<%d bytes, not shown>", k, len(v)))
-			} else {
-				parts = append(parts, fmt.Sprintf("%s=%q", k, v))
-			}
-		default:
-			rendered := fmt.Sprintf("%v", v)
-			if len(rendered) > maxApprovalValue {
-				parts = append(parts, fmt.Sprintf("%s=<%d bytes, not shown>", k, len(rendered)))
-			} else {
-				parts = append(parts, fmt.Sprintf("%s=%s", k, rendered))
-			}
+		v, ok := input[k].(string)
+		if !ok {
+			v = fmt.Sprintf("%v", input[k])
+		}
+		if len(v) > maxApprovalValue {
+			complete = false
+			sum := sha256.Sum256([]byte(v))
+			parts = append(parts, fmt.Sprintf("%s=<%d bytes, too large to display; sha256:%x>",
+				k, len(v), sum[:8]))
+			continue
+		}
+		if ok {
+			parts = append(parts, fmt.Sprintf("%s=%q", k, v))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s=%s", k, v))
 		}
 	}
 
@@ -388,8 +411,11 @@ func describeCall(name string, input map[string]any, reason string) string {
 	if len(parts) > 0 {
 		call += " " + strings.Join(parts, " ")
 	}
-	if reason != "" {
-		return call + " — " + reason
+	if !complete {
+		call += " — cannot be shown in full, so it cannot be approved; check it with `gcrab replay` and run it deliberately if you mean to"
 	}
-	return call
+	if reason != "" {
+		call += " — " + reason
+	}
+	return call, complete
 }

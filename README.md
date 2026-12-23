@@ -173,7 +173,8 @@ status, err := harness.Verify("/var/lib/myapp/gcrab", "session-1")
 - **`exec` is not exported.** A program that wants a shell writes and owns that tool itself.
 - **The gate fails closed.** An unknown decision counts as Deny, and Ask with no approver is refused. Every decision goes into the event log.
 - **The gate sees the call that will run.** Argument keys are normalized before the gate is consulted, so a model cannot use an alias (`file` for `path`, `cmd` for `command`) to slip a call past a gate that inspected the raw map and found nothing to object to. An exact name in your tool list always wins over gcrab's aliases, so your own tool called `run` is still your own.
-- **The approver is shown the arguments**, not just the tool name: `write_file path="notes/plan.md" content="..." — your reason`. A value too large to display is reported as `<N bytes, not shown>` rather than abbreviated to a prefix — a harmless-looking opening is not consent to the rest.
+- **The approver is shown the arguments**, not just the tool name: `write_file path="notes/plan.md" content="..." — your reason`.
+- **A call that cannot be shown in full is refused, not asked.** If an argument is too large to display, gcrab does not put the question to your approver at all — a yes must never approve content the operator never saw. The refusal names the argument, its size and a SHA-256 prefix, so it can be checked against the event log with `gcrab replay` and run deliberately if that is what you meant.
 - **Spend caps are on by default** ($5 a day, as in the CLI). Set `Limits` to change them, or `NoLimits` to turn them off.
 
 Names may change before v1.
