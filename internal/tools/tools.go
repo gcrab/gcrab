@@ -27,6 +27,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -50,7 +51,47 @@ type Registry struct {
 	pol      *policy.Engine
 	approver policy.Approver
 	mem      *memory.Store
-	ws       string // absolute, symlink-resolved workspace root
+
+	// ws is the absolute workspace root. It is symlink-resolved once
+	// wsResolved is true; until then it is absolute but not canonical,
+	// because the directory did not exist when the registry was built.
+	wsOnce     sync.Once
+	wsMu       sync.RWMutex
+	ws         string
+	wsResolved bool
+}
+
+// root returns the canonical workspace root, creating and resolving it on
+// first use if the constructor could not.
+//
+// Containment is a prefix comparison against this value, so it must be the
+// real path. A root left unresolved lets a symlinked workspace parent place
+// the "contained" subtree somewhere else entirely.
+func (r *Registry) root() string {
+	r.wsMu.RLock()
+	if r.wsResolved {
+		defer r.wsMu.RUnlock()
+		return r.ws
+	}
+	r.wsMu.RUnlock()
+
+	r.wsOnce.Do(func() {
+		r.wsMu.Lock()
+		defer r.wsMu.Unlock()
+		// Create it so there is something to resolve. 0700: the workspace holds
+		// agent scratch, and on a shared host it is not other users' business.
+		if err := os.MkdirAll(r.ws, 0o700); err != nil {
+			return // leave unresolved; the write itself will fail and report why
+		}
+		if resolved, err := filepath.EvalSymlinks(r.ws); err == nil {
+			r.ws = resolved
+			r.wsResolved = true
+		}
+	})
+
+	r.wsMu.RLock()
+	defer r.wsMu.RUnlock()
+	return r.ws
 }
 
 func NewRegistry(agentCfg config.AgentConfig, pol *policy.Engine, approver policy.Approver, mem *memory.Store) *Registry {
@@ -58,11 +99,18 @@ func NewRegistry(agentCfg config.AgentConfig, pol *policy.Engine, approver polic
 	if err != nil {
 		ws = agentCfg.WorkspaceDir
 	}
-	// Resolve the root itself once: the operator's own path may legitimately
+	// Resolve the root itself: the operator's own path may legitimately
 	// traverse a symlink (e.g. /home -> /System/Volumes/Data/home on macOS).
 	// Everything below the root is then required to be symlink-free.
+	//
+	// EvalSymlinks fails when the workspace does not exist yet. `gcrab run`
+	// creates it before building the registry, but an embedder using the public
+	// API need not, and an unresolved root makes the lexical containment check
+	// compare against a path that is not the real root. So resolution is also
+	// retried on first use; see root().
 	if resolved, err := filepath.EvalSymlinks(ws); err == nil {
 		ws = resolved
+		return &Registry{agentCfg: agentCfg, pol: pol, approver: approver, mem: mem, ws: ws, wsResolved: true}
 	}
 	return &Registry{agentCfg: agentCfg, pol: pol, approver: approver, mem: mem, ws: ws}
 }
@@ -88,7 +136,7 @@ func (r *Registry) Defs() []provider.ToolDef {
 		},
 		{
 			Name:        "write_file",
-			Description: "Write a text file in the agent workspace. Path is relative to the workspace root.",
+			Description: "Write a text file in the agent workspace. Path is relative to the workspace root. Content over 1MB is refused, not truncated.",
 			InputSchema: obj(map[string]any{"path": str("Relative path within the workspace"), "content": str("File content")}, "path", "content"),
 		},
 		{
@@ -193,6 +241,13 @@ func strArg(m map[string]any, k string) (string, error) {
 }
 
 const maxToolOutput = 8 * 1024
+
+// maxWriteFile bounds write_file. Unlike read_file and exec output, an
+// oversized WRITE must never be truncated: a half-written file reported as
+// success is silent corruption, and the model has no way to tell. It is also
+// the only tool that can consume unbounded disk, which on a shared host is a
+// denial of service against every other service on the box.
+const maxWriteFile = 1 << 20 // 1 MiB
 
 func (r *Registry) runExec(ctx context.Context, command string, ap policy.Approver) Result {
 	if strings.TrimSpace(command) == "" {
@@ -342,7 +397,7 @@ func (r *Registry) resolveWorkspacePath(rel string) (string, error) {
 	if strings.ContainsRune(rel, 0) {
 		return "", fmt.Errorf("path contains NUL")
 	}
-	ws := r.ws
+	ws := r.root()
 	clean := filepath.Join(ws, filepath.Clean("/"+rel))
 	if clean != ws && !strings.HasPrefix(clean, ws+string(filepath.Separator)) {
 		return "", errEscape
@@ -391,6 +446,20 @@ func (r *Registry) readFile(rel string) Result {
 }
 
 func (r *Registry) writeFile(rel, content string) Result {
+	// Refuse oversized writes BEFORE touching the filesystem: before MkdirAll,
+	// so a doomed write leaves no directories behind, and above all before the
+	// O_TRUNC open, so an existing file is not emptied by a write that is then
+	// rejected. Refusing rather than truncating is deliberate — a silently
+	// shortened file reported as "wrote N bytes" is corruption the model cannot
+	// detect and the operator has no reason to suspect.
+	if len(content) > maxWriteFile {
+		return Result{
+			Content: fmt.Sprintf("write_file: refused: %d bytes exceeds the %d-byte limit; the file was NOT modified. Write less, or split it across files.",
+				len(content), maxWriteFile),
+			IsError: true,
+			Meta:    map[string]any{"decision": "rejected_too_large", "bytes": len(content), "limit": maxWriteFile},
+		}
+	}
 	p, err := r.resolveWorkspacePath(rel)
 	if err != nil {
 		return Result{Content: "write_file: " + err.Error(), IsError: true}
