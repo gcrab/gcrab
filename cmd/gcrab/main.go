@@ -297,7 +297,7 @@ func cmdSessions() {
 // cmdMigrate imports an OpenClaw or Hermes install into gcrab's config + memory.
 // It writes a fresh config from gcrab's safe defaults (never merging into an
 // existing one), refuses to clobber an existing config.json without --force
-// (and backs up the config and memory it replaces when forced), and prints a
+// (and backs up the config it replaces when forced), and prints a
 // full mapped/skipped/secrets report so the operator can trust it.
 func cmdMigrate() {
 	args := os.Args[2:]
@@ -407,7 +407,7 @@ func cmdMigrate() {
 	case historyOnly:
 		fmt.Printf("\n%s already exists — config and memory left untouched; importing history only (pass --force to rewrite them).\n", cfgPath)
 	case cfgExists && !force:
-		fmt.Fprintf(os.Stderr, "\nmigrate: %s already exists — re-run with --force to overwrite it (the old config and memory are backed up first), or with --history to import chat history only.\n", cfgPath)
+		fmt.Fprintf(os.Stderr, "\nmigrate: %s already exists — re-run with --force to overwrite it (the old config is backed up first; memory notes are added to, not replaced), or with --history to import chat history only.\n", cfgPath)
 		os.Exit(1)
 	default:
 		if cfgExists {
@@ -431,24 +431,17 @@ func cmdMigrate() {
 				ns = migrate.MemoryNamespace
 			}
 			store := memory.New(cfg.DataDir, cfg.Agent.MemoryMaxBytes)
-			// Seed replaces the namespace wholesale. Memory already there may
-			// be notes the agent wrote since the last import, so it is copied
-			// aside first; if the copy fails, the memory is not touched.
-			bak, err := backupFile(store.Path(ns), time.Now())
-			switch {
-			case err != nil:
-				fmt.Fprintln(os.Stderr, "migrate: backing up existing memory failed, so memory was NOT replaced:", err)
+			// Imported memory becomes note files, one or more per source
+			// file, with no byte cap. Nothing already in the namespace is
+			// replaced except an earlier import of the same source, so the
+			// agent's own notes and any legacy memory file stay as they are
+			// and there is nothing to back up.
+			n, err := store.SeedNotes(ns, mem)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "migrate: seeding memory:", err)
 				failed = true
-			default:
-				if bak != "" {
-					fmt.Printf("backed up existing memory → %s\n", bak)
-				}
-				if err := store.Seed(ns, mem); err != nil {
-					fmt.Fprintln(os.Stderr, "migrate: seeding memory:", err)
-					failed = true
-				} else {
-					fmt.Printf("seeded memory → %s\n", store.Path(ns))
-				}
+			} else {
+				fmt.Printf("seeded memory → %d note file(s) in %s\n", n, store.NotesDir(ns))
 			}
 		}
 	}

@@ -119,7 +119,7 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
 | `gcrab sessions` | List sessions |
 | `gcrab budget` | Show today's spend and the configured caps |
 | `gcrab verify [session]` | Re-hash the event log and report any tampering (exit 1 if broken) |
-| `gcrab migrate <dir>` | Import an OpenClaw or Hermes install (provider, model, system prompt, allowlists, memory) and report what did and didn't map. Secrets are never copied into `config.json`, and credential-shaped strings are redacted from imported memory, persona and history. `--history` also imports chat history and is safe to re-run (sessions already imported are skipped); `--force` backs up the config and memory it replaces. Symlinks in the source are not followed. `--dry-run`, `--from auto\|openclaw\|hermes` |
+| `gcrab migrate <dir>` | Import an OpenClaw or Hermes install (provider, model, system prompt, allowlists, memory) and report what did and didn't map. Secrets are never copied into `config.json`, and credential-shaped strings are redacted from imported memory, persona and history. `--history` also imports chat history and is safe to re-run (sessions already imported are skipped); `--force` backs up the config it replaces. Imported memory is written as searchable note files with nothing cut, and importing again replaces the earlier import instead of doubling it. Symlinks in the source are not followed. `--dry-run`, `--from auto\|openclaw\|hermes` |
 | `gcrab version` | Print the version |
 
 ## Configuration reference

@@ -52,6 +52,10 @@ func (s *Store) notesDir(ns string) string {
 	return filepath.Join(s.dir, sanitize(ns))
 }
 
+// NotesDir returns the directory holding a namespace's note files (shown by
+// migrate and doctor).
+func (s *Store) NotesDir(ns string) string { return s.notesDir(ns) }
+
 // noteFileName builds a sortable, human-readable, collision-resistant name.
 // The timestamp leads so an `ls` reads chronologically, and the slug is there
 // so a person scanning the directory can tell what a note is without opening
