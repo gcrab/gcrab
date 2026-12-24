@@ -176,6 +176,8 @@ Exactly four. Everything else belongs to MCP (arriving in v0.5).
 
 The `harness` package runs gcrab's loop inside another Go program, with your own tools, approval channel and model. The event log, its hash chain, the context budget and the spend caps all work as they do in the CLI.
 
+`exec` is not exported by this package: the tool set is exactly what you pass in, and the builtins additionally run under `exec_mode: "deny"`. Build the host with `-tags=noexec` and exec is not in the binary at all.
+
 ```go
 agent, err := harness.New(harness.Options{
     DataDir:  "/var/lib/myapp/gcrab",
