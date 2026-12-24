@@ -16,6 +16,7 @@ import (
 	"github.com/gcrab/gcrab/internal/eventlog"
 	"github.com/gcrab/gcrab/internal/memory"
 	"github.com/gcrab/gcrab/internal/policy"
+	"github.com/gcrab/gcrab/internal/tools"
 )
 
 type check struct {
@@ -94,8 +95,15 @@ func Run() (string, bool) {
 	// Effective deny backstop: operators must be able to SEE that their config
 	// extended the defaults rather than replacing them.
 	pol := policy.New(cfg.Policy, cfg.DataDir)
-	add("policy", true, false, fmt.Sprintf("exec_mode=%s, memory_mode=%s, %d deny rules active (defaults are always included)",
-		pol.ExecMode(), pol.MemoryMode(), len(pol.DenyRules())))
+	// Two different things can mean "exec is off": the policy says no, or the
+	// binary has no exec in it at all. An operator auditing a host needs to
+	// tell them apart, so both are printed.
+	execNote := fmt.Sprintf("exec_mode=%s", pol.ExecMode())
+	if !tools.ExecCompiledIn() {
+		execNote = "exec NOT COMPILED IN (-tags=noexec); exec_mode=" + string(pol.ExecMode()) + " is moot"
+	}
+	add("policy", true, false, fmt.Sprintf("%s, memory_mode=%s, %d deny rules active (defaults are always included)",
+		execNote, pol.MemoryMode(), len(pol.DenyRules())))
 
 	// Spend cap: is there a brake, and can a $ cap actually be enforced?
 	model := cfg.Anthropic.Model
