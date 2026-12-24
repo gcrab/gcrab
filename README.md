@@ -56,6 +56,8 @@ The macOS and Windows binaries are not code-signed, so Gatekeeper and SmartScree
 ```sh
 # build (Go 1.22+)
 CGO_ENABLED=0 go build -ldflags="-s -w" -o gcrab ./cmd/gcrab
+# or, for a build that physically cannot run shell commands (no os/exec linked):
+CGO_ENABLED=0 go build -tags=noexec -ldflags="-s -w" -o gcrab ./cmd/gcrab
 
 ./gcrab init                                # writes ~/.gcrab/config.json (0600)
 export GCRAB_ANTHROPIC_API_KEY=sk-ant-...   # or edit the config
