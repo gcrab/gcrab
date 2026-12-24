@@ -52,6 +52,10 @@ func (s *Store) notesDir(ns string) string {
 	return filepath.Join(s.dir, sanitize(ns))
 }
 
+// NotesDir returns the directory holding a namespace's note files (shown by
+// migrate and doctor).
+func (s *Store) NotesDir(ns string) string { return s.notesDir(ns) }
+
 // noteFileName builds a sortable, human-readable, collision-resistant name.
 // The timestamp leads so an `ls` reads chronologically, and the slug is there
 // so a person scanning the directory can tell what a note is without opening
@@ -141,7 +145,8 @@ func (s *Store) AppendNote(ns, note string) (string, error) {
 // limit.
 const (
 	// maxCorpusNotes is how many notes one Recall considers. When a namespace
-	// holds more, the newest by file name are kept.
+	// holds more, the agent's own notes are kept first, newest first, and
+	// imported notes take the room that is left (see capCorpus).
 	maxCorpusNotes = 5000
 	// maxNoteRead is how much of one note file is read.
 	maxNoteRead = 256 * 1024
@@ -207,9 +212,31 @@ func (s *Store) noteNames(ns string) (names []string, total int, err error) {
 	}
 	total = len(names)
 	if total > maxCorpusNotes {
-		names = names[total-maxCorpusNotes:] // ReadDir sorts by name; names lead with a timestamp
+		names = capCorpus(names)
 	}
 	return names, total, nil
+}
+
+// capCorpus cuts a sorted list of note names to maxCorpusNotes.
+//
+// Notes the agent wrote itself are kept first, newest first by name (their
+// names lead with a timestamp); imported notes take whatever room is left.
+// Cutting the plain sorted list from the front did the opposite: "imported-"
+// sorts after every timestamp, so a large import pushed the agent's own notes
+// out of recall before any imported one.
+func capCorpus(names []string) []string {
+	var own, imported []string
+	for _, n := range names {
+		if strings.HasPrefix(n, importedPrefix) {
+			imported = append(imported, n)
+		} else {
+			own = append(own, n)
+		}
+	}
+	if len(own) >= maxCorpusNotes {
+		return own[len(own)-maxCorpusNotes:]
+	}
+	return append(own, imported[:maxCorpusNotes-len(own)]...)
 }
 
 // NoteCount reports how many notes a namespace holds and how many of them one
@@ -250,8 +277,16 @@ var importMarker = regexp.MustCompile(`(?m)^<!-- imported from (.+?) -->[ \t]*\r
 // importedPrefix starts the file name of every note written by SeedNotes.
 const importedPrefix = "imported-"
 
-// SeedNotes writes imported memory as note files, one or more per source file,
-// and returns how many it wrote.
+// SeedResult is what one SeedNotes call did.
+type SeedResult struct {
+	Written  int    // note files written
+	Sources  int    // distinct sources in the import
+	Replaced int    // leftover pieces of a re-imported source that were removed
+	Retired  int    // notes from an earlier import whose source is not in this one, moved aside
+	AsideDir string // where the retired notes were moved ("" when Retired is 0)
+}
+
+// SeedNotes writes imported memory as note files, one or more per source file.
 //
 // Seed puts everything in the single legacy file and cuts it to the byte cap,
 // which at the 4 KB default keeps the first few screens of a real memory set
@@ -260,20 +295,39 @@ const importedPrefix = "imported-"
 // and each source is split again at paragraph breaks into pieces small enough
 // that several fit in one turn's recall budget.
 //
-// It is safe to run again. File names are derived from the source name, and a
-// source's earlier pieces are removed before its new ones are written, so a
-// second import replaces the first instead of doubling it. Notes the agent
-// wrote itself are never touched.
-func (s *Store) SeedNotes(ns, content string) (int, error) {
+// It is safe to run again, and the import it leaves is the import it was given:
+//
+//   - File names are derived from the source name, so a second import writes
+//     over the first instead of doubling it. A source that shrank has its
+//     leftover pieces removed, but only after every new piece is in place.
+//     The new pieces are all written to temp files before any note is
+//     replaced, so a write that fails leaves the earlier import as it was.
+//   - Sections that share a source name are one source. (A memory file can
+//     itself contain a marker line, for instance one produced by an earlier
+//     `gcrab migrate`.) Written separately, the second would replace the first.
+//   - Notes from an earlier import whose source is NOT in this one, a file
+//     since deleted or renamed, would otherwise stay live memory for good.
+//     They are moved to a dated directory beside the notes, out of recall and
+//     not deleted, and counted in the result so the caller can say so.
+//
+// Notes the agent wrote itself are never touched. Content with nothing in it
+// changes nothing.
+func (s *Store) SeedNotes(ns, content string) (SeedResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	var res SeedResult
+	sources := splitImported(content)
+	if len(sources) == 0 {
+		return res, nil
+	}
+
 	dir := s.notesDir(ns)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return 0, err
+		return res, err
 	}
 	if !isRealDir(dir) {
-		return 0, fmt.Errorf("%s is not a directory", dir)
+		return res, fmt.Errorf("%s is not a directory", dir)
 	}
 
 	piece := s.maxBytes / 2
@@ -284,49 +338,202 @@ func (s *Store) SeedNotes(ns, content string) (int, error) {
 		piece = 256
 	}
 
-	written := 0
-	for _, src := range splitImported(content) {
-		sum := sha256.Sum256([]byte(src.name))
-		slug := slugify(src.name)
-		if len(slug) > 40 {
-			slug = strings.Trim(slug[:40], "-")
-		}
-		stem := fmt.Sprintf("%s%s-%x", importedPrefix, slug, sum[:4])
-
-		// Remove this source's earlier pieces: a file that shrank would
-		// otherwise leave its old tail behind as live memory.
-		if old, err := filepath.Glob(filepath.Join(dir, stem+"-*.md")); err == nil {
-			for _, p := range old {
-				_ = os.Remove(p)
-			}
-		}
+	// Work out every file of the new import before touching the disk.
+	type file struct{ name, body string }
+	var files []file
+	want := map[string]bool{}  // file names of the new import
+	stems := map[string]bool{} // sources in the new import
+	for _, src := range sources {
+		stem := importedStem(src.name)
+		stems[stem] = true
 		parts := splitParagraphs(src.body, piece)
 		for i, part := range parts {
 			label := src.name
 			if len(parts) > 1 {
 				label = fmt.Sprintf("%s (part %d of %d)", src.name, i+1, len(parts))
 			}
-			body := fmt.Sprintf("<!-- imported from %s -->\n%s\n", label, part)
-			if err := writeAtomic(filepath.Join(dir, fmt.Sprintf("%s-%03d.md", stem, i+1)), body); err != nil {
-				return written, err
-			}
-			written++
+			name := fmt.Sprintf("%s-%03d.md", stem, i+1)
+			want[name] = true
+			files = append(files, file{name, fmt.Sprintf("<!-- imported from %s -->\n%s\n", label, part)})
 		}
 	}
-	return written, nil
+	res.Sources = len(stems)
+
+	// What an earlier import left. Read before writing, and by listing the
+	// directory, not by glob: a "[" in the data directory path is a pattern
+	// character to Glob and made the cleanup match nothing.
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return res, err
+	}
+	var leftover, stale []string
+	for _, e := range ents {
+		name := e.Name()
+		if !e.Type().IsRegular() || !strings.HasPrefix(name, importedPrefix) || !strings.HasSuffix(name, ".md") || want[name] {
+			continue
+		}
+		if stems[stemOf(name)] {
+			leftover = append(leftover, name)
+		} else {
+			stale = append(stale, name)
+		}
+	}
+
+	// Nothing of the earlier import changes until the whole new one is on
+	// disk. Every piece is written to a temp file first, so running out of
+	// space, the likeliest failure, happens before any note is replaced; and a
+	// name that is taken by something that is not a file (which a rename could
+	// not replace) is refused here, not found halfway through.
+	for _, f := range files {
+		if fi, err := os.Lstat(filepath.Join(dir, f.name)); err == nil && !fi.Mode().IsRegular() {
+			return res, fmt.Errorf("%s exists and is not a regular file", filepath.Join(dir, f.name))
+		}
+	}
+	tmps := make([]string, 0, len(files))
+	defer func() {
+		for _, t := range tmps {
+			_ = os.Remove(t) // no-op for the ones renamed into place
+		}
+	}()
+	for _, f := range files {
+		tmp, err := writeTemp(dir, f.body)
+		if err != nil {
+			return res, err
+		}
+		tmps = append(tmps, tmp)
+	}
+	for i, f := range files {
+		if err := os.Rename(tmps[i], filepath.Join(dir, f.name)); err != nil {
+			return res, err
+		}
+		res.Written++
+	}
+	for _, name := range leftover {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			return res, err
+		}
+		res.Replaced++
+	}
+	if len(stale) > 0 {
+		aside, err := freeAsideDir(dir, clock())
+		if err != nil {
+			return res, err
+		}
+		res.AsideDir = aside
+		for _, name := range stale {
+			if err := os.Rename(filepath.Join(dir, name), filepath.Join(aside, name)); err != nil {
+				return res, err
+			}
+			res.Retired++
+		}
+	}
+	return res, nil
+}
+
+// importedStem is the file-name stem of a source's note files. The hash keeps
+// two sources whose names slugify alike ("a/b.md", "a-b.md") apart.
+func importedStem(source string) string {
+	sum := sha256.Sum256([]byte(source))
+	slug := slugify(source)
+	if len(slug) > 40 {
+		slug = strings.Trim(slug[:40], "-")
+	}
+	return fmt.Sprintf("%s%s-%x", importedPrefix, slug, sum[:4])
+}
+
+// stemOf returns the stem of an imported note's file name: the name without
+// its "-NNN.md" piece number.
+func stemOf(name string) string {
+	name = strings.TrimSuffix(name, ".md")
+	if i := strings.LastIndexByte(name, '-'); i >= 0 {
+		return name[:i]
+	}
+	return name
+}
+
+// asidePrefix starts the name of a directory holding retired imported notes.
+// It sits inside the namespace's note directory, where only regular *.md files
+// are notes, so nothing in it is recalled.
+const asidePrefix = "replaced-imports-"
+
+// freeAsideDir creates a new, empty directory for retired notes. It never
+// reuses one: two imports in the same second must not mix their leftovers.
+func freeAsideDir(dir string, now time.Time) (string, error) {
+	base := filepath.Join(dir, asidePrefix+now.UTC().Format("20060102T150405Z"))
+	path := base
+	for i := 1; ; i++ {
+		err := os.Mkdir(path, 0o700)
+		if err == nil {
+			return path, nil
+		}
+		if !os.IsExist(err) || i >= 100 {
+			return "", err
+		}
+		path = fmt.Sprintf("%s-%d", base, i)
+	}
+}
+
+// RetireLegacyImport moves a namespace's legacy single memory file aside when
+// an earlier `gcrab migrate` wrote it, and returns where it went ("" when
+// there was nothing to move).
+//
+// That file is one more candidate in every Recall. Once the same memory has
+// been imported as notes, leaving it in place keeps the earlier import live
+// beside the new one, including whatever has since been deleted at the
+// source. It is renamed, not deleted, to <ns>.md.bak-<timestamp>, which
+// nothing reads.
+//
+// A legacy file with no import marker is the agent's or the operator's own
+// writing and is left exactly where it is.
+func (s *Store) RetireLegacyImport(ns string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := s.pathFor(ns)
+	b, _, err := readRegular(path, maxLegacyRead)
+	if err != nil {
+		if os.IsNotExist(err) || errors.Is(err, errNotRegular) {
+			return "", nil
+		}
+		return "", err
+	}
+	if !importMarker.Match(b) {
+		return "", nil
+	}
+	base := path + ".bak-" + clock().UTC().Format("20060102T150405Z")
+	bak := base
+	for i := 1; ; i++ {
+		if _, err := os.Lstat(bak); os.IsNotExist(err) {
+			break
+		} else if i >= 100 {
+			return "", fmt.Errorf("no free backup name for %s", path)
+		}
+		bak = fmt.Sprintf("%s-%d", base, i)
+	}
+	if err := os.Rename(path, bak); err != nil {
+		return "", err
+	}
+	return bak, nil
 }
 
 type importedSource struct{ name, body string }
 
 // splitImported cuts migrate's concatenated memory at its source markers.
 // Text before the first marker, or content with no markers at all, becomes a
-// source named "memory".
+// source named "memory". Sections with the same source name are joined, in
+// the order they appear, into one source: each source is returned once.
 func splitImported(content string) []importedSource {
 	var out []importedSource
+	at := map[string]int{}
 	add := func(name, body string) {
-		if body = strings.TrimSpace(body); body != "" {
-			out = append(out, importedSource{name, body})
+		if body = strings.TrimSpace(body); body == "" {
+			return
 		}
+		if i, ok := at[name]; ok {
+			out[i].body += "\n\n" + body
+			return
+		}
+		at[name] = len(out)
+		out = append(out, importedSource{name, body})
 	}
 	locs := importMarker.FindAllStringSubmatchIndex(content, -1)
 	if len(locs) == 0 {

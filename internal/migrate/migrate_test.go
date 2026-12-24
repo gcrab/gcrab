@@ -356,7 +356,10 @@ func TestRedactionLeavesOrdinaryTextAlone(t *testing.T) {
 
 // The 4 KB default cap would silently discard most of a real memory set. The
 // import must say so rather than let the operator discover it afterwards.
-func TestOversizeMemoryWarnsAboutTheCap(t *testing.T) {
+// Memory over the per-turn budget is kept whole as notes, and the report says
+// how the budget applies instead of warning about a truncation that no longer
+// happens.
+func TestOversizeMemoryIsKeptAndTheBudgetExplained(t *testing.T) {
 	src := t.TempDir()
 	base := config.Default()
 	base.Agent.MemoryMaxBytes = 512
@@ -366,8 +369,10 @@ func TestOversizeMemoryWarnsAboutTheCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	joined := strings.Join(rep.Skipped, "\n")
-	if !strings.Contains(joined, "TRUNCATED") {
-		t.Errorf("the cap overflow must be reported, skipped=%v", rep.Skipped)
+	if hasSubstr(rep.Skipped, "TRUNCATED") {
+		t.Errorf("nothing is truncated any more, skipped=%v", rep.Skipped)
+	}
+	if !hasSubstr(rep.Mapped, "kept as searchable notes") {
+		t.Errorf("the report must say how the recall budget applies, mapped=%v", rep.Mapped)
 	}
 }

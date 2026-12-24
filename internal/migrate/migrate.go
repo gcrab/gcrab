@@ -156,9 +156,12 @@ func Import(srcDir string, want Source, base config.Config) (config.Config, stri
 			base.Agent.MemoryNamespace = MemoryNamespace
 			rep.mapped(fmt.Sprintf("agent.memory_namespace ← %q, so every chat reads the imported memory (and shares new notes). Clear it for per-chat memory; the imported memory will then not be read.", MemoryNamespace))
 		}
+		// Imported memory is written as note files, which have no corpus cap:
+		// nothing is cut. agent.memory_max_bytes is the per-turn recall
+		// budget, so it decides how much of this is read on one turn, not how
+		// much is kept.
 		if cap := base.Agent.MemoryMaxBytes; cap > 0 && len(mem) > cap {
-			rep.skip(fmt.Sprintf("memory is %d bytes but agent.memory_max_bytes is %d — %d bytes WILL BE TRUNCATED on seed. Raise the cap before importing, or most of this history is lost.",
-				len(mem), cap, len(mem)-cap))
+			rep.mapped(fmt.Sprintf("memory is %d bytes and agent.memory_max_bytes is %d — all of it is kept as searchable notes; each turn recalls up to %d bytes of the notes that match", len(mem), cap, cap))
 		}
 	} else {
 		rep.skip("memory — none found")
