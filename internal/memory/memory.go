@@ -214,6 +214,10 @@ func writeAtomic(path, content string) error {
 		return err
 	}
 	defer os.Remove(tmp) // no-op once renamed
+	// #nosec G703 -- tmp was just made by writeTemp inside dir, and dir is
+	// filepath.Dir(path) above; every caller builds path under the store's own
+	// directory, with pathFor reducing the namespace to [A-Za-z0-9_-], so it
+	// can carry no separator and no "..".
 	return os.Rename(tmp, path)
 }
 
