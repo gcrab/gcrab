@@ -17,7 +17,9 @@ package migrate
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,6 +28,10 @@ import (
 
 	"github.com/gcrab/gcrab/internal/config"
 )
+
+// MemoryNamespace is the namespace imported memory is seeded into: the one in
+// the returned config, or this default when the config named none.
+const MemoryNamespace = "default"
 
 // Source identifies which incumbent a directory came from.
 type Source string
@@ -59,9 +65,20 @@ type scavenged struct {
 	env map[string]string
 	// memory is concatenated markdown from MEMORY.md / USER.md / memory*.md.
 	memory string
-	// prompt is the first system-prompt / persona file body found.
-	prompt    string
-	promptSrc string
+	// prompt is the best-RANKED system-prompt / persona file body found.
+	prompt     string
+	promptSrc  string
+	promptRank int
+	// memFiles counts the memory files concatenated into memory, and
+	// memRedactions records credential-shaped strings removed from them.
+	memFiles      int
+	memRedactions map[string]int
+	// root is the directory being imported, for naming files relative to it.
+	root string
+	// symlinks counts entries skipped because they were symlinks, and
+	// truncated names files larger than maxBytes whose tail was not read.
+	symlinks  int
+	truncated []string
 	// files counts what was read (for the report).
 	files int
 }
@@ -103,6 +120,10 @@ func Import(srcDir string, want Source, base config.Config) (config.Config, stri
 
 	// --- system prompt / persona ---
 	if p := firstString(sc, systemPromptKeys); p != "" {
+		// A persona is sent to the model on every turn, exactly like memory,
+		// so it gets the same credential pass.
+		p, found := redactCredentials(p)
+		sc.addRedactions(found)
 		base.Agent.SystemPrompt = p
 		rep.mapped("agent.system_prompt ← config key")
 	} else if sc.prompt != "" {
@@ -125,9 +146,45 @@ func Import(srcDir string, want Source, base config.Config) (config.Config, stri
 	// --- memory ---
 	mem := strings.TrimSpace(sc.memory)
 	if mem != "" {
-		rep.mapped(fmt.Sprintf("memory ← %d bytes of MEMORY.md/USER.md (default namespace)", len(mem)))
+		rep.mapped(fmt.Sprintf("memory ← %d bytes from %d file(s) (namespace %q)", len(mem), sc.memFiles, MemoryNamespace))
+		// With memory_namespace empty, every chat reads a namespace named
+		// after its own session, so memory seeded into "default" would sit on
+		// disk and never reach a prompt. Imported memory belonged to the agent
+		// as a whole, so the import shares it the same way — and says so,
+		// because it also means chats share what they remember from now on.
+		if base.Agent.MemoryNamespace == "" {
+			base.Agent.MemoryNamespace = MemoryNamespace
+			rep.mapped(fmt.Sprintf("agent.memory_namespace ← %q, so every chat reads the imported memory (and shares new notes). Clear it for per-chat memory; the imported memory will then not be read.", MemoryNamespace))
+		}
+		// Imported memory is written as note files, which have no corpus cap:
+		// nothing is cut. agent.memory_max_bytes is the per-turn recall
+		// budget, so it decides how much of this is read on one turn, not how
+		// much is kept.
+		if cap := base.Agent.MemoryMaxBytes; cap > 0 && len(mem) > cap {
+			rep.mapped(fmt.Sprintf("memory is %d bytes and agent.memory_max_bytes is %d — all of it is kept as searchable notes; each turn recalls up to %d bytes of the notes that match", len(mem), cap, cap))
+		}
 	} else {
-		rep.skip("memory — no MEMORY.md/USER.md found")
+		rep.skip("memory — none found")
+	}
+	if len(sc.memRedactions) > 0 {
+		kinds := make([]string, 0, len(sc.memRedactions))
+		total := 0
+		for k, n := range sc.memRedactions {
+			kinds = append(kinds, fmt.Sprintf("%s x%d", k, n))
+			total += n
+		}
+		sort.Strings(kinds)
+		rep.secret(fmt.Sprintf("%d credential-shaped string(s) were REDACTED from imported memory and persona files (%s). The values were not copied into the config, the memory, or this report. Treat them as compromised and rotate them.",
+			total, strings.Join(kinds, ", ")))
+	}
+
+	if sc.symlinks > 0 {
+		rep.skip(fmt.Sprintf("%d symlink(s) were NOT followed — an import reads only files that are really inside %s; copy the targets in if you want them", sc.symlinks, srcDir))
+	}
+	if len(sc.truncated) > 0 {
+		sort.Strings(sc.truncated)
+		rep.skip(fmt.Sprintf("%d file(s) are larger than %d KB and only their first %d KB was read: %s",
+			len(sc.truncated), maxBytes/1024, maxBytes/1024, strings.Join(sc.truncated, ", ")))
 	}
 
 	rep.mapped(fmt.Sprintf("(scanned %d config files)", sc.files))
@@ -237,7 +294,7 @@ var skipDirs = map[string]bool{
 }
 
 func scavenge(root string) (*scavenged, error) {
-	sc := &scavenged{kv: map[string]any{}, env: map[string]string{}}
+	sc := &scavenged{kv: map[string]any{}, env: map[string]string{}, root: root}
 	rootDepth := strings.Count(filepath.Clean(root), string(filepath.Separator))
 
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
@@ -256,6 +313,15 @@ func scavenge(root string) (*scavenged, error) {
 		if sc.files >= maxFiles {
 			return filepath.SkipDir
 		}
+		// A symlink is never followed. WalkDir already declines to descend
+		// into a symlinked directory; a symlinked FILE would otherwise be
+		// opened and read, so `memory/notes.md -> /etc/shadow` (or a link to
+		// another user's file) would be copied into memory and from there into
+		// every prompt.
+		if d.Type()&os.ModeSymlink != 0 {
+			sc.symlinks++
+			return nil
+		}
 		name := strings.ToLower(d.Name())
 		ext := strings.ToLower(filepath.Ext(name))
 
@@ -269,7 +335,7 @@ func scavenge(root string) (*scavenged, error) {
 		case ext == ".yaml" || ext == ".yml":
 			sc.readYAMLish(path)
 			sc.files++
-		case isMemoryFile(name):
+		case isMemoryPath(path, name):
 			sc.readMemory(path)
 			sc.files++
 		case isPromptFile(name):
@@ -281,20 +347,51 @@ func scavenge(root string) (*scavenged, error) {
 	return sc, err
 }
 
-func isMemoryFile(name string) bool {
-	return name == "memory.md" || name == "user.md" || (strings.HasPrefix(name, "memory") && strings.HasSuffix(name, ".md"))
+// isMemoryPath decides whether a file is memory CONTENT.
+//
+// Name matching alone missed almost all of it. On a real install, 109 of 129
+// memory files were dated or topic-named markdown sitting INSIDE a directory
+// called memory/ ("2026-03-20.md", "2026-02-08-playbook.md"); only the 20
+// literal MEMORY.md files matched. The directory is the signal, not the name.
+func isMemoryPath(path, name string) bool {
+	if name == "memory.md" || name == "user.md" ||
+		(strings.HasPrefix(name, "memory") && strings.HasSuffix(name, ".md")) {
+		return true
+	}
+	return strings.HasSuffix(name, ".md") &&
+		strings.EqualFold(filepath.Base(filepath.Dir(path)), "memory")
+}
+
+// promptFileRank orders persona/system-prompt files by how directly they
+// describe WHO the agent is. Lower wins.
+//
+// SOUL.md is OpenClaw's persona convention and was previously not recognised
+// at all, so every SOUL.md on an install was silently skipped and the import
+// reported "system prompt / persona — none found". It ranks first: an agent's
+// soul file is its identity, while AGENTS.md and TOOLS.md describe how it
+// operates.
+//
+// The rank also replaces "whichever file the directory walk reached first",
+// which made the result depend on filesystem order when an install had both.
+var promptFileRank = map[string]int{
+	"soul.md":           0,
+	"persona.md":        1,
+	"character.md":      2,
+	"system.md":         3,
+	"system_prompt.txt": 4,
+	"agents.md":         5,
+	"agent.md":          6,
+	"prompt.md":         7,
+	"instructions.md":   8,
 }
 
 func isPromptFile(name string) bool {
-	switch name {
-	case "system.md", "agents.md", "agent.md", "persona.md", "system_prompt.txt", "prompt.md", "instructions.md":
-		return true
-	}
-	return false
+	_, ok := promptFileRank[name]
+	return ok
 }
 
 func (sc *scavenged) readJSON(path string) {
-	b, err := readCapped(path)
+	b, err := sc.read(path)
 	if err != nil {
 		return
 	}
@@ -333,7 +430,7 @@ func flatten(v any, out map[string]any) {
 }
 
 func (sc *scavenged) readEnv(path string) {
-	b, err := readCapped(path)
+	b, err := sc.read(path)
 	if err != nil {
 		return
 	}
@@ -358,7 +455,7 @@ func (sc *scavenged) readEnv(path string) {
 
 // readYAMLish is a best-effort top-level `key: value` scanner (no YAML dep).
 func (sc *scavenged) readYAMLish(path string) {
-	b, err := readCapped(path)
+	b, err := sc.read(path)
 	if err != nil {
 		return
 	}
@@ -384,7 +481,7 @@ func (sc *scavenged) readYAMLish(path string) {
 }
 
 func (sc *scavenged) readMemory(path string) {
-	b, err := readCapped(path)
+	b, err := sc.read(path)
 	if err != nil {
 		return
 	}
@@ -392,35 +489,110 @@ func (sc *scavenged) readMemory(path string) {
 	if body == "" {
 		return
 	}
+	// Memory is injected into the system prompt on EVERY turn, so a credential
+	// sitting in a memory file is handed to the model on every request. Found
+	// on a real install: live-looking Telegram bot tokens in three files.
+	// Importing them as-is would copy the credential into a second system and
+	// a second prompt surface.
+	body, found := redactCredentials(body)
+	sc.addRedactions(found)
+	sc.memFiles++
 	if sc.memory != "" {
 		sc.memory += "\n\n"
 	}
-	sc.memory += fmt.Sprintf("<!-- imported from %s -->\n%s", filepath.Base(path), body)
+	// The path relative to the source, not the bare file name: an install has
+	// one MEMORY.md per agent, and "imported from MEMORY.md" twenty times says
+	// nothing about whose memory each block was.
+	sc.memory += fmt.Sprintf("<!-- imported from %s -->\n%s", sc.rel(path), body)
 }
 
-func (sc *scavenged) readPrompt(path, display string) {
-	if sc.prompt != "" {
-		return // first prompt file wins
+func (sc *scavenged) addRedactions(found map[string]int) {
+	for kind, n := range found {
+		if sc.memRedactions == nil {
+			sc.memRedactions = map[string]int{}
+		}
+		sc.memRedactions[kind] += n
 	}
-	b, err := readCapped(path)
+}
+
+// rel names a file relative to the directory being imported.
+func (sc *scavenged) rel(path string) string {
+	if r, err := filepath.Rel(sc.root, path); err == nil && !strings.HasPrefix(r, "..") {
+		return filepath.ToSlash(r)
+	}
+	return filepath.Base(path)
+}
+
+// read is readCapped that records a file whose tail was cut off, so the report
+// can say so instead of importing a silent prefix.
+func (sc *scavenged) read(path string) ([]byte, error) {
+	b, truncated, err := readCapped(path, maxBytes)
+	if err == nil && truncated {
+		sc.truncated = append(sc.truncated, sc.rel(path))
+	}
+	return b, err
+}
+
+// readPrompt keeps the best-RANKED prompt file rather than the first one the
+// walk happened to reach, so an install carrying both SOUL.md and AGENTS.md
+// maps its persona deterministically instead of by directory order.
+func (sc *scavenged) readPrompt(path, display string) {
+	rank, ok := promptFileRank[strings.ToLower(filepath.Base(path))]
+	if !ok {
+		return
+	}
+	if sc.prompt != "" && rank >= sc.promptRank {
+		return
+	}
+	b, err := sc.read(path)
 	if err != nil {
 		return
 	}
 	if body := strings.TrimSpace(string(b)); body != "" {
+		// Same credential pass as memory: the persona is in every prompt too.
+		body, found := redactCredentials(body)
+		sc.addRedactions(found)
 		sc.prompt = body
 		sc.promptSrc = display
+		sc.promptRank = rank
 	}
 }
 
-func readCapped(path string) ([]byte, error) {
-	f, err := os.Open(path) // #nosec G304 -- operator-supplied source dir being imported
+// errNotRegular is returned for a symlink, device, FIFO or directory.
+var errNotRegular = errors.New("not a regular file (symlinks are not followed)")
+
+// openRegular opens path only if it is a regular file. It refuses a symlink
+// rather than following it, and refuses devices and FIFOs, which could block
+// the import or feed it unbounded data.
+func openRegular(path string) (*os.File, error) {
+	fi, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
+	if !fi.Mode().IsRegular() {
+		return nil, errNotRegular
+	}
+	// #nosec G304 -- operator-supplied source dir being imported
+	return os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+}
+
+// readCapped reads at most limit bytes of a regular file. truncated reports
+// that the file was larger, so a caller can report or refuse instead of
+// treating a prefix as the whole file.
+func readCapped(path string, limit int) (b []byte, truncated bool, err error) {
+	f, err := openRegular(path)
+	if err != nil {
+		return nil, false, err
+	}
 	defer f.Close()
-	buf := make([]byte, maxBytes)
-	n, _ := f.Read(buf)
-	return buf[:n], nil
+	b, err = io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(b) > limit {
+		return b[:limit], true, nil
+	}
+	return b, false, nil
 }
 
 // detect guesses the incumbent from directory fingerprints. Real migration

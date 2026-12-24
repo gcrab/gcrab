@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -83,25 +84,47 @@ func (s *Store) Path(ns string) string { return s.pathFor(ns) }
 func (s *Store) Read(ns string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, err := os.ReadFile(s.pathFor(ns)) // #nosec G304 -- sanitized namespace under the data dir
+	// A regular file only: a symlink at this path would be read into the
+	// prompt on every turn.
+	b, _, err := readRegular(s.pathFor(ns), maxLegacyRead)
 	if err != nil {
 		return ""
 	}
 	return string(b)
 }
 
-// Namespaces lists the memory files that exist (for doctor).
+// maxLegacyRead bounds the read of a legacy single-file memory. Append and
+// Seed keep that file under the byte cap; this only guards against one that
+// was put there by hand.
+const maxLegacyRead = 4 << 20
+
+// Namespaces lists the namespaces that hold memory (for doctor), sorted: both
+// legacy single files (<ns>.md) and note directories (<ns>/ with at least one
+// note). Listing only the files hid every namespace written since notes became
+// one file each, so doctor reported no memory pressure for them.
 func (s *Store) Namespaces() []string {
 	ents, err := os.ReadDir(s.dir)
 	if err != nil {
 		return nil
 	}
-	var out []string
+	seen := map[string]bool{}
 	for _, e := range ents {
-		if n, ok := strings.CutSuffix(e.Name(), ".md"); ok {
-			out = append(out, n)
+		switch {
+		case e.Type().IsRegular():
+			if n, ok := strings.CutSuffix(e.Name(), ".md"); ok && n != "" {
+				seen[n] = true
+			}
+		case e.IsDir():
+			if total, _ := s.NoteCount(e.Name()); total > 0 {
+				seen[e.Name()] = true
+			}
 		}
 	}
+	out := make([]string, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Strings(out)
 	return out
 }
 
@@ -188,28 +211,46 @@ func writeAtomic(path, content string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".memory-*.tmp")
+	tmp, err := writeTemp(dir, content)
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
 	defer os.Remove(tmp) // no-op once renamed
-	if err := f.Chmod(0o600); err != nil {
+	// #nosec G703 -- tmp was just made by writeTemp inside dir, and dir is
+	// filepath.Dir(path) above; every caller builds path under the store's own
+	// directory, with pathFor reducing the namespace to [A-Za-z0-9_-], so it
+	// can carry no separator and no "..".
+	return os.Rename(tmp, path)
+}
+
+// writeTemp writes content to a new synced temp file in dir (mode 0600) and
+// returns its path, for the caller to rename into place. On error nothing is
+// left behind.
+func writeTemp(dir, content string) (string, error) {
+	f, err := os.CreateTemp(dir, ".memory-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	fail := func(err error) (string, error) {
 		_ = f.Close()
-		return err
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		return fail(err)
 	}
 	if _, err := f.WriteString(content); err != nil {
-		_ = f.Close()
-		return err
+		return fail(err)
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
+		return fail(err)
 	}
 	if err := f.Close(); err != nil {
-		return err
+		_ = os.Remove(tmp)
+		return "", err
 	}
-	return os.Rename(tmp, path)
+	return tmp, nil
 }
 
 func truncateRunes(s string, n int) string {

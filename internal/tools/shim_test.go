@@ -111,6 +111,10 @@ func TestShimUnknownToolUntouched(t *testing.T) {
 // End-to-end through the registry: a `cmd`-shaped exec call actually runs and
 // its result is tagged as shim-normalized.
 func TestShimEndToEndThroughRegistry(t *testing.T) {
+	if !ExecCompiledIn() {
+		t.Skip("asserts a normalized exec call actually runs; this build leaves exec out (-tags=noexec)")
+	}
+
 	r := execRegistry(t)
 	res := r.Run(context.Background(), "shell", map[string]any{"cmd": "echo shimmed"})
 	if res.IsError {

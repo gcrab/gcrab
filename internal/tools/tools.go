@@ -24,10 +24,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/gcrab/gcrab/internal/config"
@@ -50,7 +49,47 @@ type Registry struct {
 	pol      *policy.Engine
 	approver policy.Approver
 	mem      *memory.Store
-	ws       string // absolute, symlink-resolved workspace root
+
+	// ws is the absolute workspace root. It is symlink-resolved once
+	// wsResolved is true; until then it is absolute but not canonical,
+	// because the directory did not exist when the registry was built.
+	wsOnce     sync.Once
+	wsMu       sync.RWMutex
+	ws         string
+	wsResolved bool
+}
+
+// root returns the canonical workspace root, creating and resolving it on
+// first use if the constructor could not.
+//
+// Containment is a prefix comparison against this value, so it must be the
+// real path. A root left unresolved lets a symlinked workspace parent place
+// the "contained" subtree somewhere else entirely.
+func (r *Registry) root() string {
+	r.wsMu.RLock()
+	if r.wsResolved {
+		defer r.wsMu.RUnlock()
+		return r.ws
+	}
+	r.wsMu.RUnlock()
+
+	r.wsOnce.Do(func() {
+		r.wsMu.Lock()
+		defer r.wsMu.Unlock()
+		// Create it so there is something to resolve. 0700: the workspace holds
+		// agent scratch, and on a shared host it is not other users' business.
+		if err := os.MkdirAll(r.ws, 0o700); err != nil {
+			return // leave unresolved; the write itself will fail and report why
+		}
+		if resolved, err := filepath.EvalSymlinks(r.ws); err == nil {
+			r.ws = resolved
+			r.wsResolved = true
+		}
+	})
+
+	r.wsMu.RLock()
+	defer r.wsMu.RUnlock()
+	return r.ws
 }
 
 func NewRegistry(agentCfg config.AgentConfig, pol *policy.Engine, approver policy.Approver, mem *memory.Store) *Registry {
@@ -58,11 +97,18 @@ func NewRegistry(agentCfg config.AgentConfig, pol *policy.Engine, approver polic
 	if err != nil {
 		ws = agentCfg.WorkspaceDir
 	}
-	// Resolve the root itself once: the operator's own path may legitimately
+	// Resolve the root itself: the operator's own path may legitimately
 	// traverse a symlink (e.g. /home -> /System/Volumes/Data/home on macOS).
 	// Everything below the root is then required to be symlink-free.
+	//
+	// EvalSymlinks fails when the workspace does not exist yet. `gcrab run`
+	// creates it before building the registry, but an embedder using the public
+	// API need not, and an unresolved root makes the lexical containment check
+	// compare against a path that is not the real root. So resolution is also
+	// retried on first use; see root().
 	if resolved, err := filepath.EvalSymlinks(ws); err == nil {
 		ws = resolved
+		return &Registry{agentCfg: agentCfg, pol: pol, approver: approver, mem: mem, ws: ws, wsResolved: true}
 	}
 	return &Registry{agentCfg: agentCfg, pol: pol, approver: approver, mem: mem, ws: ws}
 }
@@ -75,12 +121,8 @@ func (r *Registry) Defs() []provider.ToolDef {
 	obj := func(props map[string]any, required ...string) map[string]any {
 		return map[string]any{"type": "object", "properties": props, "required": required}
 	}
-	return []provider.ToolDef{
-		{
-			Name:        "exec",
-			Description: "Run a shell command on the host. Output is truncated to 8KB. Subject to operator policy; may require approval.",
-			InputSchema: obj(map[string]any{"command": str("The shell command to run")}, "command"),
-		},
+	// exec comes from execDefs so a -tags=noexec build offers nothing for it.
+	return append(execDefs(), []provider.ToolDef{
 		{
 			Name:        "read_file",
 			Description: "Read a text file from the agent workspace. Path is relative to the workspace root.",
@@ -88,7 +130,7 @@ func (r *Registry) Defs() []provider.ToolDef {
 		},
 		{
 			Name:        "write_file",
-			Description: "Write a text file in the agent workspace. Path is relative to the workspace root.",
+			Description: "Write a text file in the agent workspace. Path is relative to the workspace root. Content over 1MB is refused, not truncated.",
 			InputSchema: obj(map[string]any{"path": str("Relative path within the workspace"), "content": str("File content")}, "path", "content"),
 		},
 		{
@@ -96,7 +138,7 @@ func (r *Registry) Defs() []provider.ToolDef {
 			Description: "Append a short durable note to persistent memory (plaintext MEMORY.md, bounded size). Use sparingly for facts worth keeping across sessions.",
 			InputSchema: obj(map[string]any{"note": str("The note to remember (one or two sentences)")}, "note"),
 		},
-	}
+	}...)
 }
 
 // Run executes a tool call.
@@ -168,7 +210,7 @@ func (r *Registry) dispatch(ctx context.Context, name string, input map[string]a
 		if err != nil {
 			return argErr(err)
 		}
-		return r.remember(memNS, note)
+		return r.remember(memNS, note, ap)
 	default:
 		return Result{Content: "unknown tool: " + name, IsError: true}
 	}
@@ -194,134 +236,12 @@ func strArg(m map[string]any, k string) (string, error) {
 
 const maxToolOutput = 8 * 1024
 
-func (r *Registry) runExec(ctx context.Context, command string, ap policy.Approver) Result {
-	if strings.TrimSpace(command) == "" {
-		return Result{Content: "exec: empty command", IsError: true}
-	}
-	decision, operatorReason, modelReason := r.pol.CheckExec(command)
-	// operatorReason names the matched rule: it goes to the event log and the
-	// approval prompt. modelReason is vague on purpose — naming the rule that
-	// tripped would give the model a bypass oracle to iterate against.
-	meta := map[string]any{"decision": string(decision), "reason": operatorReason}
-
-	switch decision {
-	case policy.Deny:
-		return Result{Content: "Command denied by policy: " + modelReason, IsError: true, Meta: meta}
-	case policy.Ask:
-		if ap == nil {
-			meta["decision"] = "denied_no_approver"
-			meta["reason"] = "exec_mode=ask but no operator approval channel is available"
-			return Result{Content: "Command requires operator approval, but no approval channel is available.", IsError: true, Meta: meta}
-		}
-		if !ap.Approve("exec", command) {
-			meta["decision"] = "denied_by_operator"
-			return Result{Content: "Command was not approved by the operator.", IsError: true, Meta: meta}
-		}
-		meta["decision"] = "approved_by_operator"
-	}
-
-	out, timedOut, runErr := r.spawn(ctx, command)
-	text := truncateUTF8(out, maxToolOutput, "\n[...output truncated at 8KB...]")
-
-	if timedOut {
-		meta["timed_out"] = true
-		return Result{Content: text + "\n[command timed out and its process group was killed]", IsError: true, Meta: meta}
-	}
-	if runErr != nil {
-		return Result{Content: fmt.Sprintf("%s\n[exit error: %v]", text, runErr), IsError: true, Meta: meta}
-	}
-	if text == "" {
-		text = "[command succeeded with no output]"
-	}
-	return Result{Content: text, Meta: meta}
-}
-
-// spawn runs the command with the four properties that make exec survivable:
-// minimal env, own process group, streaming-bounded output, and a timeout that
-// actually kills the tree.
-func (r *Registry) spawn(ctx context.Context, command string) (out string, timedOut bool, runErr error) {
-	timeout := time.Duration(r.pol.TimeoutSeconds()) * time.Second
-
-	// #nosec G204 -- running an operator-supplied shell command IS this tool.
-	// Every invocation passes through policy.CheckExec first (deny backstop +
-	// RCE-shape detection), then an out-of-band operator approval in ask mode.
-	cmd := exec.Command("/bin/sh", "-c", command)
-	cmd.Dir = r.ws
-	cmd.Env = minimalEnv()
-	setProcGroup(cmd)
-
-	// An explicit pipe (an *os.File) is handed straight to the child, so
-	// os/exec does NOT spawn an internal copier that Wait() would block on.
-	// With cmd.Stdout as a plain io.Writer, a backgrounded grandchild holding
-	// the write end kept Wait() blocked long past the timeout.
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		return "", false, err
-	}
-	cmd.Stdout = pw
-	cmd.Stderr = pw
-
-	if err := cmd.Start(); err != nil {
-		_ = pw.Close()
-		_ = pr.Close()
-		return "", false, err
-	}
-	_ = pw.Close() // parent drops its copy; only the child holds the write end now
-
-	var buf bytes.Buffer
-	readDone := make(chan struct{})
-	go func() {
-		defer close(readDone)
-		// Bound what we keep, then drain so the child never blocks on a full pipe.
-		_, _ = io.CopyN(&buf, pr, maxToolOutput+1)
-		_, _ = io.Copy(io.Discard, pr)
-	}()
-
-	waitDone := make(chan error, 1)
-	go func() { waitDone <- cmd.Wait() }()
-
-	select {
-	case runErr = <-waitDone:
-	case <-ctx.Done():
-		timedOut = true
-		killProcGroup(cmd)
-		<-waitDone
-	case <-time.After(timeout):
-		timedOut = true
-		killProcGroup(cmd)
-		<-waitDone
-	}
-
-	// Always reap the group: a command that backgrounded a child and exited
-	// cleanly must not leave it running.
-	killProcGroup(cmd)
-
-	// Closing the read end unblocks the reader even when a surviving
-	// grandchild still holds the write end.
-	_ = pr.Close()
-	<-readDone
-
-	return buf.String(), timedOut, runErr
-}
-
-// minimalEnv is the entire environment a command sees. The agent's own
-// credentials (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, GCRAB_TELEGRAM_BOT_TOKEN,
-// …) are injected by systemd into gcrab's process and must never be inherited:
-// otherwise `env` is a one-line key exfiltration.
-func minimalEnv() []string {
-	keep := []string{"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TERM"}
-	env := make([]string, 0, len(keep)+1)
-	for _, k := range keep {
-		if v, ok := os.LookupEnv(k); ok && v != "" {
-			env = append(env, k+"="+v)
-		}
-	}
-	if os.Getenv("PATH") == "" {
-		env = append(env, "PATH=/usr/local/bin:/usr/bin:/bin")
-	}
-	env = append(env, "GCRAB_TOOL=1")
-	return env
-}
+// maxWriteFile bounds write_file. Unlike read_file and exec output, an
+// oversized WRITE must never be truncated: a half-written file reported as
+// success is silent corruption, and the model has no way to tell. It is also
+// the only tool that can consume unbounded disk, which on a shared host is a
+// denial of service against every other service on the box.
+const maxWriteFile = 1 << 20 // 1 MiB
 
 var errEscape = errors.New("path escapes workspace")
 
@@ -342,7 +262,7 @@ func (r *Registry) resolveWorkspacePath(rel string) (string, error) {
 	if strings.ContainsRune(rel, 0) {
 		return "", fmt.Errorf("path contains NUL")
 	}
-	ws := r.ws
+	ws := r.root()
 	clean := filepath.Join(ws, filepath.Clean("/"+rel))
 	if clean != ws && !strings.HasPrefix(clean, ws+string(filepath.Separator)) {
 		return "", errEscape
@@ -391,6 +311,20 @@ func (r *Registry) readFile(rel string) Result {
 }
 
 func (r *Registry) writeFile(rel, content string) Result {
+	// Refuse oversized writes BEFORE touching the filesystem: before MkdirAll,
+	// so a doomed write leaves no directories behind, and above all before the
+	// O_TRUNC open, so an existing file is not emptied by a write that is then
+	// rejected. Refusing rather than truncating is deliberate — a silently
+	// shortened file reported as "wrote N bytes" is corruption the model cannot
+	// detect and the operator has no reason to suspect.
+	if len(content) > maxWriteFile {
+		return Result{
+			Content: fmt.Sprintf("write_file: refused: %d bytes exceeds the %d-byte limit; the file was NOT modified. Write less, or split it across files.",
+				len(content), maxWriteFile),
+			IsError: true,
+			Meta:    map[string]any{"decision": "rejected_too_large", "bytes": len(content), "limit": maxWriteFile},
+		}
+	}
 	p, err := r.resolveWorkspacePath(rel)
 	if err != nil {
 		return Result{Content: "write_file: " + err.Error(), IsError: true}
@@ -418,14 +352,45 @@ func (r *Registry) writeFile(rel, content string) Result {
 	return Result{Content: fmt.Sprintf("wrote %d bytes to %s", len(content), rel)}
 }
 
-func (r *Registry) remember(ns, note string) Result {
+// remember appends a note to the namespace's memory, subject to
+// policy.memory_mode.
+//
+// The gate exists because memory is the model's only durable write channel: a
+// note is re-injected into the system prompt of every later turn in this
+// namespace, so one write made under a prompt injection outlives the content
+// that caused it. The approval detail is the note itself, so an operator in
+// ask mode sees exactly what would be persisted.
+func (r *Registry) remember(ns, note string, ap policy.Approver) Result {
 	if strings.TrimSpace(note) == "" {
 		return Result{Content: "remember: empty note", IsError: true}
 	}
-	if err := r.mem.Append(ns, note); err != nil {
-		return Result{Content: "remember: " + err.Error(), IsError: true}
+
+	decision, reason := r.pol.CheckMemory()
+	meta := map[string]any{"decision": string(decision), "reason": reason}
+	switch decision {
+	case policy.Deny:
+		return Result{Content: "remember: denied by policy.", IsError: true, Meta: meta}
+	case policy.Ask:
+		if ap == nil {
+			meta["decision"] = "denied_no_approver"
+			meta["reason"] = "memory_mode=ask but no operator approval channel is available"
+			return Result{Content: "remember: requires operator approval, but no approval channel is available.", IsError: true, Meta: meta}
+		}
+		if !ap.Approve("remember", note) {
+			meta["decision"] = "denied_by_operator"
+			return Result{Content: "remember: not approved by the operator.", IsError: true, Meta: meta}
+		}
+		meta["decision"] = "approved_by_operator"
 	}
-	return Result{Content: "noted."}
+
+	path, err := r.mem.AppendNote(ns, note)
+	if err != nil {
+		return Result{Content: "remember: " + err.Error(), IsError: true, Meta: meta}
+	}
+	// One note, one file. Nothing is evicted to make room for it, so a new
+	// note never costs an old one — which is what the byte-capped rollup did.
+	meta["note_file"] = filepath.Base(path)
+	return Result{Content: "noted.", Meta: meta}
 }
 
 // truncateUTF8 cuts s to at most n bytes WITHOUT splitting a rune, then appends

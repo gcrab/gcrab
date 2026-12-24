@@ -115,6 +115,15 @@ type TelegramConfig struct {
 type PolicyConfig struct {
 	// ExecMode: "deny" | "ask" | "allow". Default "ask".
 	ExecMode string `json:"exec_mode"`
+	// MemoryMode governs the remember tool: "allow" | "ask" | "deny".
+	// Default "allow", which is what gcrab did before the knob existed.
+	//
+	// Memory is the model's only durable write channel: a note persists into
+	// the system prompt of every later turn in that namespace. An operator who
+	// runs exec_mode=ask probably wants memory_mode=ask too, but the default
+	// stays "allow" because flipping it would make every remember fail
+	// whenever no operator is on the other end of the channel.
+	MemoryMode string `json:"memory_mode"`
 	// ExecTimeoutSeconds kills runaway commands.
 	ExecTimeoutSeconds int `json:"exec_timeout_seconds"`
 	// DenySubstrings always block, in every backend, regardless of mode.
@@ -175,6 +184,7 @@ func Default() Config {
 		Telegram: TelegramConfig{Enabled: false},
 		Policy: PolicyConfig{
 			ExecMode:           "ask",
+			MemoryMode:         "allow",
 			ExecTimeoutSeconds: 60,
 			DenySubstrings:     DefaultDenySubstrings,
 		},
@@ -311,6 +321,13 @@ func (c *Config) Validate() error {
 	case "deny", "ask", "allow":
 	default:
 		return fmt.Errorf("policy.exec_mode must be deny|ask|allow, got %q", c.Policy.ExecMode)
+	}
+	// An empty value means a config written before memory_mode existed; treat
+	// it as the documented default rather than rejecting the file.
+	switch c.Policy.MemoryMode {
+	case "", "allow", "ask", "deny":
+	default:
+		return fmt.Errorf("policy.memory_mode must be allow|ask|deny, got %q", c.Policy.MemoryMode)
 	}
 	if c.Agent.ContextBudgetTokens < 1000 {
 		return fmt.Errorf("agent.context_budget_tokens too small (min 1000)")

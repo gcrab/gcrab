@@ -8,7 +8,10 @@
 // The tool set is an allowlist. The agent can call exactly the tools passed in
 // Options.Tools and nothing else; an empty list means the model gets no tools
 // at all. The built-in exec tool is deliberately not exported here: an embedder
-// that wants a shell has to write and own that tool itself.
+// that wants a shell has to write and own that tool itself. The builtins also
+// run under an exec_mode of deny as a second lock, and a host built with
+// -tags=noexec leaves exec out of the binary altogether, so no change to this
+// package can reintroduce it.
 //
 // Before any tool runs, the optional Gate decides Allow, Deny or Ask. Ask goes
 // to the Approver, and with no Approver every Ask is refused. Both decisions

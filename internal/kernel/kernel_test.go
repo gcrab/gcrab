@@ -106,6 +106,10 @@ func TestBudgetEnforcedOnEveryProviderCall(t *testing.T) {
 // making provider calls once the cap is reached (fail-closed), and the reply
 // says so.
 func TestSpendCapHaltsTheLoop(t *testing.T) {
+	if !tools.ExecCompiledIn() {
+		t.Skip("drives the tool loop through exec, which this build leaves out (-tags=noexec)")
+	}
+
 	p := &scriptedProvider{maxRounds: 100} // would loop until MaxToolTurns
 	base := t.TempDir()
 	data := filepath.Join(base, "data")
@@ -146,6 +150,10 @@ func TestSpendCapHaltsTheLoop(t *testing.T) {
 
 // Trims must be visible in the log, never silent.
 func TestTrimsAreLogged(t *testing.T) {
+	if !tools.ExecCompiledIn() {
+		t.Skip("drives the tool loop through exec, which this build leaves out (-tags=noexec)")
+	}
+
 	p := &scriptedProvider{maxRounds: 7}
 	k, cfg := newTestKernel(t, p, 8)
 	if _, err := k.Handle(context.Background(), "trims", "hello"); err != nil {
