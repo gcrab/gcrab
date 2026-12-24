@@ -1,12 +1,8 @@
-//go:build windows
+//go:build windows && !noexec
 
 package tools
 
 import "os/exec"
-
-// Windows has no O_NOFOLLOW; the jail's explicit per-component symlink check
-// still applies, so this only forgoes the final-component race guard.
-const oNoFollow = 0
 
 // setProcGroup is a no-op on Windows; job objects would be the equivalent.
 func setProcGroup(cmd *exec.Cmd) {}

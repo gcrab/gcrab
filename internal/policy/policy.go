@@ -155,6 +155,28 @@ func containsPath(s, p string) bool {
 // DenyRules returns the effective backstop (for `gcrab doctor` / policy test).
 func (e *Engine) DenyRules() []string { return append([]string(nil), e.deny...) }
 
+// CheckMemory decides whether the remember tool may write.
+//
+// Separate from CheckExec because the risk is different in kind, not degree.
+// exec is immediate and visible in its result; a memory write is quiet now and
+// loud later — it lands in the system prompt of every subsequent turn in that
+// namespace, including turns long after whatever prompted it has scrolled out
+// of history. Operators who want a human in the loop for durable state can set
+// memory_mode=ask without paying the approval cost on every command.
+//
+// Defaults to Allow when unset: that is what gcrab did before the mode
+// existed, and a config written against an older version must keep working.
+func (e *Engine) CheckMemory() (Decision, string) {
+	switch strings.ToLower(strings.TrimSpace(e.cfg.MemoryMode)) {
+	case "deny":
+		return Deny, "policy.memory_mode=deny"
+	case "ask":
+		return Ask, "policy.memory_mode=ask"
+	default:
+		return Allow, "policy.memory_mode=allow"
+	}
+}
+
 // CheckExec decides whether a shell command may run.
 //
 // The deny backstop applies in EVERY mode including "allow"; there is no
@@ -615,4 +637,19 @@ func (e *Engine) ExecMode() string {
 		return "ask"
 	}
 	return e.cfg.ExecMode
+}
+
+// MemoryMode reports the effective remember policy, resolving the empty value
+// to its default so doctor shows what gcrab will actually do rather than what
+// the file happens to say.
+func (e *Engine) MemoryMode() string {
+	d, _ := e.CheckMemory()
+	switch d {
+	case Deny:
+		return "deny"
+	case Ask:
+		return "ask"
+	default:
+		return "allow"
+	}
 }

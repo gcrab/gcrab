@@ -29,9 +29,11 @@ What gcrab defends:
 | exec | Policy-checked in every mode. The destructive-command and remote-code-execution backstop is the union of built-ins and operator rules — config is additive and cannot shrink it. |
 | exec environment | Minimal env; gcrab's own API keys are never inherited by a child process. |
 | exec lifetime | Own process group, SIGKILLed on timeout and after exit; output bounded as it streams. |
+| exec, at link time | `-tags=noexec` leaves exec out of the binary: `os/exec` is not linked, the tool is not advertised to the model, and a call to it is refused before any policy check. |
 | File tools | Jailed to the workspace: lexical containment, no symlink components, `O_NOFOLLOW`. The workspace must be disjoint from the data directory. |
 | Channels | Deny-by-default allowlist; an empty allowlist refuses to start. `allowed_user_ids` gates individuals inside a group. |
-| Event log | Append-only, sequence-numbered; gaps are reported at replay. Write failures abort the turn rather than continuing unlogged. |
+| Memory | Interpolated into the system prompt with its `<memory>` delimiters escaped, so a note cannot close the block and become prompt. Writes are subject to `memory_mode`. |
+| Event log | Append-only and sequence-numbered; each record carries the SHA-256 of the one before it, so `gcrab verify` detects edits, reordering and deletions within the log, and gaps are reported at replay. Write failures abort the turn rather than continuing unlogged. |
 | Secrets | Config enforced at mode 0600 on load; the Telegram bot token is redacted from every logged error. |
 
 What gcrab does **not** defend:
@@ -60,8 +62,29 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallFilter=@system-service
 ```
 
+Where the agent has no legitimate need to run commands, build with
+`-tags=noexec`. That is a stronger guarantee than `exec_mode: "deny"` and a
+different kind: `exec_mode` is a runtime setting, so it holds only as long as
+the policy engine is consulted and the config on disk is what you think it is,
+while a binary without `os/exec` linked cannot spawn a process however it is
+configured or talked to. `gcrab doctor` prints which of the two is in force.
+The file tools, memory and channels are unaffected.
+
 Keep `exec_mode: "ask"` unless you have a sandbox around gcrab itself. Set
 `allowed_user_ids` if the bot is in any group chat.
+
+Consider `memory_mode: "ask"`. Memory is the model's only durable write
+channel: a note is re-injected into the system prompt of any later turn in its
+namespace whose text the note is relevant to, so a write made under a prompt
+injection outlives the content that caused it. Retrieval narrows *which* turns
+re-inject a given note; it does not bound how long one survives, and nothing is
+evicted to make room, so a planted note persists until a human deletes the
+file. Each turn's event log records which note files were injected
+(`memory_notes`), which is where to start when an agent behaves oddly. The default is `"allow"`, which is what gcrab did before the
+mode existed — an unattended bot with `memory_mode: "ask"` and nobody on the
+channel cannot remember anything at all, so raising it is a deliberate
+operator choice. If the agent reads untrusted input (fetched pages, files it
+did not write, command output), set it.
 
 ## Security regression suite
 

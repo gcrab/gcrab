@@ -48,6 +48,17 @@ jobs:
       - name: security regression suite
         run: go test -tags=audit ./...
 
+      # The noexec build must keep working, or the tag rots and the link-time
+      # guarantee quietly stops being available.
+      - name: noexec build (exec left out at link time)
+        run: |
+          go vet -tags=noexec ./...
+          go test -tags=noexec ./...
+          go build -tags=noexec -o /tmp/gcrab-noexec ./cmd/gcrab
+          if go tool nm /tmp/gcrab-noexec | grep -q 'os/exec\.'; then
+            echo "os/exec is linked into a -tags=noexec build"; exit 1
+          fi
+
       - name: build all targets
         run: make release
 

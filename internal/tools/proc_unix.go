@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !noexec
 
 package tools
 
@@ -6,10 +6,6 @@ import (
 	"os/exec"
 	"syscall"
 )
-
-// oNoFollow makes open(2) fail if the final path component is a symlink,
-// closing the check-then-open race in the workspace jail.
-const oNoFollow = syscall.O_NOFOLLOW
 
 // setProcGroup puts the child in its own process group so the whole tree can be
 // killed on timeout. Without this, `sh -c "sleep 99999 &"` outlives the timeout.
