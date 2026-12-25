@@ -90,6 +90,19 @@ func normalizeKey(s string) string {
 // anything was rewritten (for logging/observability). It mutates a copy, never
 // the caller's map. Unknown names are returned unchanged so the dispatcher can
 // still report "unknown tool".
+// NormalizeCall exposes the shim to callers that dispatch tools themselves
+// (the public harness package). They must gate on the call that will actually
+// RUN, not the one the model sent: normalizing afterwards would let a model
+// use alias argument keys to slip a call past a gate that inspected the raw
+// map and found nothing to object to.
+//
+// It is idempotent — normalizing an already-canonical call rewrites nothing —
+// so a caller may normalize before gating even though the registry normalizes
+// again on dispatch.
+func NormalizeCall(name string, input map[string]any) (string, map[string]any, bool) {
+	return normalizeCall(name, input)
+}
+
 func normalizeCall(name string, input map[string]any) (string, map[string]any, bool) {
 	changed := false
 

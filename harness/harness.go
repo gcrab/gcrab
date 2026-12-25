@@ -23,8 +23,10 @@ package harness
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/gcrab/gcrab/internal/budget"
@@ -113,6 +115,13 @@ type Options struct {
 	// MemoryNamespace shares one memory across sessions. Empty gives each
 	// session its own.
 	MemoryNamespace string
+	// MemoryMode governs RememberTool: "allow" (the default, also used for
+	// ""), "ask" or "deny". A note is re-injected into the system prompt of
+	// every later turn, so an embedder that wants a person to see each one
+	// sets "ask": the turn's Approver is shown the note itself, and a note
+	// too long to show in full is refused. This is independent of Gate, which
+	// still runs first.
+	MemoryMode string
 
 	// Limits are the spend caps. The zero value uses gcrab's default brake
 	// ($5 a day); set NoLimits to run with no caps.
@@ -157,8 +166,17 @@ func New(opts Options) (*Agent, error) {
 	}
 	cfg := config.Config{DataDir: opts.DataDir, Agent: agentCfg}
 
+	memMode := strings.ToLower(strings.TrimSpace(opts.MemoryMode))
+	switch memMode {
+	case "":
+		memMode = "allow"
+	case "allow", "ask", "deny":
+	default:
+		return nil, fmt.Errorf("harness: MemoryMode must be allow, ask or deny, got %q", opts.MemoryMode)
+	}
+
 	mem := memory.New(opts.DataDir, agentCfg.MemoryMaxBytes)
-	set, err := newToolSet(opts.Tools, opts.Gate, mem, agentCfg.MemoryMaxBytes)
+	set, err := newToolSet(opts.Tools, opts.Gate, mem, agentCfg.MemoryMaxBytes, memMode)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +258,7 @@ type toolSet struct {
 	gate  Gate
 }
 
-func newToolSet(list []Tool, gate Gate, mem *memory.Store, memMax int) (*toolSet, error) {
+func newToolSet(list []Tool, gate Gate, mem *memory.Store, memMax int, memMode string) (*toolSet, error) {
 	s := &toolSet{tools: map[string]Tool{}, gate: gate}
 	for i, t := range list {
 		if t == nil {
@@ -254,7 +272,7 @@ func newToolSet(list []Tool, gate Gate, mem *memory.Store, memMax int) (*toolSet
 			return nil, fmt.Errorf("harness: tool %q is listed twice", name)
 		}
 		if b, ok := t.(*builtin); ok {
-			b.bind(mem, memMax)
+			b.bind(mem, memMax, memMode)
 		}
 		s.order = append(s.order, name)
 		s.tools[name] = t
@@ -271,27 +289,86 @@ func (s *toolSet) Defs() []provider.ToolDef {
 }
 
 func (s *toolSet) RunWith(ctx context.Context, name string, input map[string]any, ap policy.Approver, memNS string) tools.Result {
-	t, ok := s.tools[name]
+	// Resolve the name before anything else. An EXACT allowlist match always
+	// wins, so an embedder's own tool called "run" or "note" is never captured
+	// by the shim's alias for exec or remember.
+	//
+	// An alias only ever resolves to one of gcrab's own builtins. The alias
+	// table describes gcrab's tools; an embedder's tool that happens to share
+	// a canonical name ("write_file") did not ask for "save" to reach it.
+	resolved := name
+	if _, ok := s.tools[resolved]; !ok {
+		if canon, _, _ := tools.NormalizeCall(name, input); canon != name {
+			if _, ok := s.tools[canon].(*builtin); ok {
+				resolved = canon
+			}
+		}
+	}
+	t, ok := s.tools[resolved]
 	if !ok {
 		return tools.Result{Content: "unknown tool: " + name, IsError: true,
 			Meta: map[string]any{"decision": string(Deny), "reason": "not in the allowlist"}}
 	}
+
+	// Normalize the arguments BEFORE gating. The builtins normalize alias
+	// argument keys on dispatch (file->path, data->content, cmd->command), so
+	// gating the raw map let a model slip a call past a gate that inspected
+	// {"file": "secret.txt"}, found no "path" to object to, allowed it, and
+	// then watched the shim rewrite it into exactly the call the gate forbids.
+	// The gate and the approver must see what will RUN. NormalizeCall is
+	// idempotent, so the registry normalizing again on dispatch is a no-op.
+	//
+	// Only gcrab's own builtins are normalized. The alias tables are keyed by
+	// tool NAME, so an embedder's tool called "remember" or "write_file" (or
+	// reached as "note"/"write") would otherwise have its arguments rewritten
+	// — text->note, file->path — into keys its author never defined. A custom
+	// tool receives exactly what the model sent, and so do its gate and
+	// approver.
+	shimmed := resolved != name
+	if _, ok := t.(*builtin); ok {
+		var rewrote bool
+		_, input, rewrote = tools.NormalizeCall(resolved, input)
+		shimmed = shimmed || rewrote
+	}
+
 	var gateMeta map[string]any
 	if s.gate != nil {
-		d, reason := s.gate(name, input)
+		d, reason := s.gate(resolved, input)
 		switch d {
 		case Allow:
 			gateMeta = map[string]any{"decision": string(Allow), "reason": reason}
 		case Ask:
-			if ap == nil || !ap.Approve(name, reason) {
-				return tools.Result{Content: name + ": not approved", IsError: true,
+			// The approver is given the arguments, not just the tool name and
+			// the gate's own reason. "Approve write_file?" is not a question
+			// anyone can answer: the path and the content are the decision.
+			//
+			// If any argument is too large to show in full, the call is
+			// REFUSED rather than asked. Rendering it as "<N bytes, not
+			// shown>" and asking anyway makes a yes approve content the
+			// operator never saw, and puts the burden on them to notice three
+			// words in a prompt they are clicking through. gcrab does not ask
+			// a question it cannot show the basis for.
+			detail, complete := describeCall(resolved, input, reason)
+			if !complete {
+				return tools.Result{Content: resolved + ": refused — " + detail, IsError: true,
+					Meta: map[string]any{"decision": "ask_refused_undisplayable", "reason": reason}}
+			}
+			if ap == nil || !ap.Approve(resolved, detail) {
+				return tools.Result{Content: resolved + ": not approved", IsError: true,
 					Meta: map[string]any{"decision": "ask_refused", "reason": reason}}
 			}
 			gateMeta = map[string]any{"decision": "ask_approved", "reason": reason}
 		default: // Deny, or anything unrecognised: fail closed
-			return tools.Result{Content: name + ": denied by policy", IsError: true,
+			return tools.Result{Content: resolved + ": denied by policy", IsError: true,
 				Meta: map[string]any{"decision": string(Deny), "reason": reason}}
 		}
+	}
+	if shimmed {
+		if gateMeta == nil {
+			gateMeta = map[string]any{}
+		}
+		gateMeta["shim"] = "normalized"
+		gateMeta["shim_from"] = name
 	}
 	res := t.Run(withMemNS(ctx, memNS), input, ap)
 	out := tools.Result{Content: res.Content, IsError: res.IsError, Meta: res.Meta}
@@ -315,4 +392,79 @@ func withMemNS(ctx context.Context, ns string) context.Context {
 func memNSFrom(ctx context.Context) string {
 	ns, _ := ctx.Value(memNSKey{}).(string)
 	return ns
+}
+
+// maxApprovalValue bounds one rendered argument value in an approval prompt.
+const maxApprovalValue = 400
+
+// describeCall renders a tool call for a human deciding whether to allow it,
+// and reports whether every argument could be shown in full.
+//
+// complete is false when any argument (its name plus its value) exceeds
+// maxApprovalValue. The caller must
+// then REFUSE rather than ask: a value the operator cannot see is not a value
+// they can consent to, and abbreviating it to a prefix would be worse still —
+// a harmless-looking opening is not consent to the rest, and the tail is where
+// anything worth hiding would go.
+//
+// When a value is withheld, its size and a SHA-256 prefix are given instead.
+// That is what makes the refusal actionable rather than merely obstructive:
+// the full arguments are already in the event log (the tool_call record is
+// written before the policy decision), so an operator can find the call with
+// `gcrab replay`, confirm the digest matches what they are looking at, and
+// decide deliberately — outside a prompt they are clicking through.
+//
+// Argument names come from the model just as values do, so they are quoted
+// and bounded the same way. Printed raw, a key such as
+// `path="/tmp/ok" content` would read as two approved-looking fields in the
+// prompt; quoted, it reads as the one odd key it is. A name's length counts
+// toward the limit, so a huge key cannot push the real arguments out of view.
+//
+// Keys are sorted so the same call always reads the same way.
+func describeCall(name string, input map[string]any, reason string) (string, bool) {
+	keys := make([]string, 0, len(input))
+	for k := range input {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	complete := true
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		v, ok := input[k].(string)
+		if !ok {
+			v = fmt.Sprintf("%v", input[k])
+		}
+		if len(k) > maxApprovalValue {
+			complete = false
+			sum := sha256.Sum256([]byte(k))
+			parts = append(parts, fmt.Sprintf("<argument name of %d bytes, too large to display; sha256:%x>",
+				len(k), sum[:8]))
+			continue
+		}
+		if len(k)+len(v) > maxApprovalValue {
+			complete = false
+			sum := sha256.Sum256([]byte(v))
+			parts = append(parts, fmt.Sprintf("%q=<%d bytes, too large to display; sha256:%x>",
+				k, len(v), sum[:8]))
+			continue
+		}
+		if ok {
+			parts = append(parts, fmt.Sprintf("%q=%q", k, v))
+		} else {
+			parts = append(parts, fmt.Sprintf("%q=%s", k, v))
+		}
+	}
+
+	call := name
+	if len(parts) > 0 {
+		call += " " + strings.Join(parts, " ")
+	}
+	if !complete {
+		call += " — cannot be shown in full, so it cannot be approved; check it with `gcrab replay` and run it deliberately if you mean to"
+	}
+	if reason != "" {
+		call += " — " + reason
+	}
+	return call, complete
 }
