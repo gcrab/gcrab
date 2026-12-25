@@ -25,10 +25,18 @@ import (
 	"github.com/gcrab/gcrab/internal/tools"
 )
 
+// ToolRunner is what the loop needs from a tool set: the definitions to send
+// the model and a way to run one call. *tools.Registry satisfies it; embedders
+// (the public harness package) supply their own allowlisted set.
+type ToolRunner interface {
+	Defs() []provider.ToolDef
+	RunWith(ctx context.Context, name string, input map[string]any, ap policy.Approver, memNS string) tools.Result
+}
+
 type Kernel struct {
 	cfg    config.Config
 	prov   provider.Provider
-	tools  *tools.Registry
+	tools  ToolRunner
 	mem    *memory.Store
 	ledger *budget.Ledger
 
@@ -40,7 +48,7 @@ type Kernel struct {
 	locks map[string]*sync.Mutex
 }
 
-func New(cfg config.Config, prov provider.Provider, reg *tools.Registry, mem *memory.Store, ledger *budget.Ledger) *Kernel {
+func New(cfg config.Config, prov provider.Provider, reg ToolRunner, mem *memory.Store, ledger *budget.Ledger) *Kernel {
 	return &Kernel{cfg: cfg, prov: prov, tools: reg, mem: mem, ledger: ledger, locks: map[string]*sync.Mutex{}}
 }
 
