@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -25,6 +26,10 @@ type scriptedProvider struct {
 	rounds    int
 	maxRounds int
 	sizes     []int
+	// tool is the call issued each round. Zero value means exec with a command
+	// that prints 8000 bytes, which is what most tests here want.
+	tool      string
+	toolInput map[string]any
 }
 
 func (s *scriptedProvider) Name() string { return "scripted" }
@@ -47,11 +52,15 @@ func (s *scriptedProvider) Chat(ctx context.Context, system string, msgs []provi
 	if s.rounds > s.maxRounds {
 		return &provider.Response{Text: "done", StopReason: "end_turn"}, nil
 	}
+	name, input := s.tool, s.toolInput
+	if name == "" {
+		name = "exec"
+		input = map[string]any{"command": "printf 'A%.0s' $(seq 1 8000)"}
+	}
 	return &provider.Response{
 		StopReason: "tool_use",
 		ToolUses: []provider.ToolUse{{
-			ID: fmt.Sprintf("call_%d", s.rounds), Name: "exec",
-			Input: map[string]any{"command": "printf 'A%.0s' $(seq 1 8000)"},
+			ID: fmt.Sprintf("call_%d", s.rounds), Name: name, Input: input,
 		}},
 	}, nil
 }
@@ -150,14 +159,35 @@ func TestSpendCapHaltsTheLoop(t *testing.T) {
 
 // Trims must be visible in the log, never silent.
 func TestTrimsAreLogged(t *testing.T) {
-	if !tools.ExecCompiledIn() {
-		t.Skip("drives the tool loop through exec, which this build leaves out (-tags=noexec)")
-	}
-
 	p := &scriptedProvider{maxRounds: 7}
 	k, cfg := newTestKernel(t, p, 8)
+	// Drive the context over the budget with read_file, not exec. This test
+	// used to run a command that printed 8000 bytes, but the shell's output
+	// size varies between runs: when a round returned little or nothing the
+	// context never exceeded the budget, no trim happened, and the test failed
+	// as though the trim logging were broken. read_file truncates at exactly
+	// 8KB, so every round adds the same amount and the budget is certain to be
+	// passed. It also needs no subprocess, so this runs under -tags=noexec too.
+	big := filepath.Join(cfg.Agent.WorkspaceDir, "big.txt")
+	if err := os.WriteFile(big, bytes.Repeat([]byte("A"), 16*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.tool, p.toolInput = "read_file", map[string]any{"path": "big.txt"}
+
 	if _, err := k.Handle(context.Background(), "trims", "hello"); err != nil {
 		t.Fatal(err)
+	}
+	// The premise, asserted rather than assumed: the loop ran enough rounds to
+	// pass the budget, and every call was still held under it, which can only
+	// happen by trimming.
+	if len(p.sizes) < 4 {
+		t.Fatalf("expected several provider calls, got %d (sizes=%v)", len(p.sizes), p.sizes)
+	}
+	for i, sz := range p.sizes {
+		if sz > cfg.Agent.ContextBudgetTokens {
+			t.Fatalf("call %d exceeded the budget: %d > %d (sizes=%v)",
+				i, sz, cfg.Agent.ContextBudgetTokens, p.sizes)
+		}
 	}
 	events, err := eventlog.Read(cfg.DataDir, "trims")
 	if err != nil {
@@ -170,7 +200,7 @@ func TestTrimsAreLogged(t *testing.T) {
 		}
 	}
 	if trims == 0 {
-		t.Error("budget trims occurred but no context_trim event was written")
+		t.Error("the context was trimmed to fit the budget but no context_trim event was written")
 	}
 }
 
