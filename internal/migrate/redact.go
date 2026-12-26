@@ -7,6 +7,8 @@ import "regexp"
 // positive here silently mangles an agent's memory, so the patterns are
 // narrow on purpose and anything they miss is caught by review, not by
 // widening them until they bite ordinary prose.
+// The Telegram pattern has no word-boundary anchors: in ".../bot123456789:AA..."
+// there is no boundary before the digits, and a token may end in "-".
 var credentialPatterns = []struct {
 	kind string
 	re   *regexp.Regexp
@@ -18,7 +20,7 @@ var credentialPatterns = []struct {
 	{"github token", regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{36,}\b`)},
 	{"google api key", regexp.MustCompile(`\bAIza[A-Za-z0-9_-]{35}\b`)},
 	{"aws access key id", regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
-	{"telegram bot token", regexp.MustCompile(`\b[0-9]{8,10}:AA[A-Za-z0-9_-]{33,}\b`)},
+	{"telegram bot token", regexp.MustCompile(`[0-9]{8,10}:AA[A-Za-z0-9_-]{33,}`)},
 	{"slack token", regexp.MustCompile(`\bxox[abprs]-[A-Za-z0-9-]{10,}\b`)},
 	// Legacy OpenAI keys have no vendor infix: "sk-" and 48 alphanumerics. It
 	// runs after the sk-or-/sk-ant-/sk-proj- patterns, whose matches are

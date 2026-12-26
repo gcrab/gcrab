@@ -24,9 +24,11 @@ package harness
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/gcrab/gcrab/internal/budget"
@@ -271,7 +273,7 @@ func newToolSet(list []Tool, gate Gate, mem *memory.Store, memMax int, memMode s
 		if _, dup := s.tools[name]; dup {
 			return nil, fmt.Errorf("harness: tool %q is listed twice", name)
 		}
-		if b, ok := t.(*builtin); ok {
+		if b, ok := asBuiltin(t); ok {
 			b.bind(mem, memMax, memMode)
 		}
 		s.order = append(s.order, name)
@@ -299,7 +301,7 @@ func (s *toolSet) RunWith(ctx context.Context, name string, input map[string]any
 	resolved := name
 	if _, ok := s.tools[resolved]; !ok {
 		if canon, _, _ := tools.NormalizeCall(name, input); canon != name {
-			if _, ok := s.tools[canon].(*builtin); ok {
+			if _, ok := asBuiltin(s.tools[canon]); ok {
 				resolved = canon
 			}
 		}
@@ -325,7 +327,7 @@ func (s *toolSet) RunWith(ctx context.Context, name string, input map[string]any
 	// tool receives exactly what the model sent, and so do its gate and
 	// approver.
 	shimmed := resolved != name
-	if _, ok := t.(*builtin); ok {
+	if _, ok := asBuiltin(t); ok {
 		var rewrote bool
 		_, input, rewrote = tools.NormalizeCall(resolved, input)
 		shimmed = shimmed || rewrote
@@ -397,6 +399,10 @@ func memNSFrom(ctx context.Context) string {
 // maxApprovalValue bounds one rendered argument value in an approval prompt.
 const maxApprovalValue = 400
 
+// maxApprovalDetail bounds the whole rendered prompt, matching the 1,500 bytes
+// the CLI and Telegram approvers accept.
+const maxApprovalDetail = 1500
+
 // describeCall renders a tool call for a human deciding whether to allow it,
 // and reports whether every argument could be shown in full.
 //
@@ -433,7 +439,13 @@ func describeCall(name string, input map[string]any, reason string) (string, boo
 	for _, k := range keys {
 		v, ok := input[k].(string)
 		if !ok {
-			v = fmt.Sprintf("%v", input[k])
+			// JSON, not %v: nested newlines must not reach the prompt raw.
+			raw, err := json.Marshal(input[k])
+			if err != nil {
+				complete = false
+				raw = []byte("<unrenderable>")
+			}
+			v = string(raw)
 		}
 		if len(k) > maxApprovalValue {
 			complete = false
@@ -449,22 +461,27 @@ func describeCall(name string, input map[string]any, reason string) (string, boo
 				k, len(v), sum[:8]))
 			continue
 		}
-		if ok {
-			parts = append(parts, fmt.Sprintf("%q=%q", k, v))
-		} else {
-			parts = append(parts, fmt.Sprintf("%q=%s", k, v))
-		}
+		// %q also escapes bidi and zero-width characters, which JSON leaves as is.
+		parts = append(parts, fmt.Sprintf("%q=%q", k, v))
 	}
 
 	call := name
 	if len(parts) > 0 {
 		call += " " + strings.Join(parts, " ")
 	}
+	quoted := ""
+	if reason != "" {
+		quoted = " — " + strconv.Quote(reason)
+	}
+	if size := len(call) + len(quoted); size > maxApprovalDetail {
+		complete = false
+		sum := sha256.Sum256([]byte(call + quoted))
+		call = fmt.Sprintf("%s <%d arguments, %d bytes rendered, too large to display; sha256:%x>",
+			name, len(keys), size, sum[:8])
+		quoted = ""
+	}
 	if !complete {
 		call += " — cannot be shown in full, so it cannot be approved; check it with `gcrab replay` and run it deliberately if you mean to"
 	}
-	if reason != "" {
-		call += " — " + reason
-	}
-	return call, complete
+	return call + quoted, complete
 }
