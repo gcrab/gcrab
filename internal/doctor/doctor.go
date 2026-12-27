@@ -282,25 +282,32 @@ func webChecks(cfg config.Config, pol *policy.Engine) []check {
 		if cfg.Web.Search.APIKey != "" {
 			key = ", key present (" + mask(cfg.Web.Search.APIKey) + ")"
 		}
-		out = append(out, check{"web search", true, cfg.Web.Search.DailySearches == 0,
+		// No daily cap is a warning, not a note: it renders as ⚠.
+		noCap := cfg.Web.Search.DailySearches == 0
+		out = append(out, check{"web search", !noCap, noCap,
 			fmt.Sprintf("%s%s, %s, $%.4f per search counted toward limits.daily_usd", prov, key, capNote, cfg.Web.Search.SearchUSD())})
 	}
 
+	// The checks below are warnings: ok=false with warn=true, which doctor
+	// renders as ⚠ and does not count as a failure. (ok=true with warn=true
+	// is a note and renders as a plain pass, which is not what a risky
+	// combination should look like.)
+	//
 	// A fetch is also a way to send: the URL carries whatever the model puts
 	// in it. In allow mode with no host list, nobody sees that URL first.
 	if mode == "allow" && len(cfg.Web.AllowHosts) == 0 {
-		out = append(out, check{"web exposure", true, true,
+		out = append(out, check{"web exposure", false, true,
 			"web_mode=allow with no web.allow_hosts: the agent can request any public URL unasked, and a URL can carry data out. Use web_mode=ask, or list the hosts it needs."})
 	}
 	// The taint rule holds exec and remember to ask for the rest of a turn
 	// that saw web content. It does not follow content into later turns, so
 	// the durable-write and command gates should not be on allow at all.
 	if pol.MemoryMode() == "allow" {
-		out = append(out, check{"web + memory", true, true,
+		out = append(out, check{"web + memory", false, true,
 			"memory_mode=allow with web on: within a turn that read the web, remember is held to ask, but a later turn is not. Set policy.memory_mode=ask."})
 	}
 	if tools.ExecCompiledIn() && pol.ExecMode() == "allow" {
-		out = append(out, check{"web + exec", true, true,
+		out = append(out, check{"web + exec", false, true,
 			"exec_mode=allow with web on: within a turn that read the web, exec is held to ask, but a later turn is not. Set policy.exec_mode=ask."})
 	}
 	return out

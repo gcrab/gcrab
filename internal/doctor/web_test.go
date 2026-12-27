@@ -41,14 +41,14 @@ func TestWebChecksNameTheRiskyCombinations(t *testing.T) {
 	if c, ok := find(cs, "web search"); !ok || c.ok {
 		t.Errorf("brave with no key must FAIL, got %+v", c)
 	}
-	if c, ok := find(cs, "web exposure"); !ok || !c.warn {
+	if c, ok := find(cs, "web exposure"); !ok || !c.warn || c.ok {
 		t.Errorf("allow with no host list must warn, got %+v", c)
 	}
-	if c, ok := find(cs, "web + memory"); !ok || !c.warn {
+	if c, ok := find(cs, "web + memory"); !ok || !c.warn || c.ok {
 		t.Errorf("memory_mode=allow with web on must warn, got %+v", c)
 	}
 	if tools.ExecCompiledIn() {
-		if c, ok := find(cs, "web + exec"); !ok || !c.warn {
+		if c, ok := find(cs, "web + exec"); !ok || !c.warn || c.ok {
 			t.Errorf("exec_mode=allow with web on must warn, got %+v", c)
 		}
 	}

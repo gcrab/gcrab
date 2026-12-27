@@ -312,6 +312,11 @@ func TestWebFetchPaging(t *testing.T) {
 		if m == nil {
 			break
 		}
+		// The hint is gcrab's own line, so it sits before the frame, not
+		// inside the part the model is told not to act on.
+		if strings.Index(res.Content, m[0]) > strings.Index(res.Content, "[BEGIN UNTRUSTED") {
+			t.Fatalf("offset %d: the read-on hint is inside the untrusted frame", offset)
+		}
 		next := 0
 		for _, c := range m[1] {
 			next = next*10 + int(c-'0')

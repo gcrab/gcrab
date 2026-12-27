@@ -274,22 +274,25 @@ func (r *Registry) webFetch(ctx context.Context, rawURL string, offset int, ap p
 	}
 	end := offset + len(window)
 
-	var b strings.Builder
-	if page.Title != "" {
-		b.WriteString("Title: " + clipMeta(page.Title) + "\n")
-	}
+	// gcrab's own lines go OUTSIDE the frame. The frame tells the model not
+	// to act on what is inside it, and "call web_fetch again with offset=N"
+	// is something it should act on. The title is the page's, so it stays in.
+	var head strings.Builder
 	switch {
 	case total == 0:
-		b.WriteString("(the page has no readable text; it may need JavaScript, which web_fetch does not run)\n")
+		head.WriteString("(the page has no readable text; it may need JavaScript, which web_fetch does not run)\n")
 	case more:
-		fmt.Fprintf(&b, "Showing bytes %d-%d of %d. Call web_fetch again with offset=%d for more.\n", offset, end, total, end)
+		fmt.Fprintf(&head, "Showing bytes %d-%d of %d. Call web_fetch again with offset=%d for more.\n", offset, end, total, end)
 	case offset > 0:
-		fmt.Fprintf(&b, "Showing bytes %d-%d of %d (end of page).\n", offset, end, total)
+		fmt.Fprintf(&head, "Showing bytes %d-%d of %d (end of page).\n", offset, end, total)
 	}
 	if page.Truncated {
-		b.WriteString("(the page was larger than gcrab reads; the end is cut)\n")
+		head.WriteString("(the page was larger than gcrab reads; the end is cut)\n")
 	}
-	b.WriteString("\n")
+	var b strings.Builder
+	if page.Title != "" {
+		b.WriteString("Title: " + clipMeta(page.Title) + "\n\n")
+	}
 	b.WriteString(window)
 
 	source := page.URL
@@ -301,7 +304,7 @@ func (r *Registry) webFetch(ctx context.Context, rawURL string, offset int, ap p
 		// No frame, no content: page text is never returned unmarked.
 		return Result{Content: "web_fetch: internal error preparing the page; nothing was returned.", IsError: true, Untrusted: true, Meta: meta}
 	}
-	return Result{Content: framed, Untrusted: true, Meta: meta}
+	return Result{Content: head.String() + framed, Untrusted: true, Meta: meta}
 }
 
 func (r *Registry) webSearch(ctx context.Context, query string, count int, ap policy.Approver) Result {
