@@ -105,6 +105,12 @@ func Run() (string, bool) {
 	add("policy", true, false, fmt.Sprintf("%s, memory_mode=%s, %d deny rules active (defaults are always included)",
 		execNote, pol.MemoryMode(), len(pol.DenyRules())))
 
+	// Web tools: are they on, and if so, is the configuration one the operator
+	// would choose with the trade-offs in front of them?
+	for _, c := range webChecks(cfg, pol) {
+		add(c.name, c.ok, c.warn, c.msg)
+	}
+
 	// Spend cap: is there a brake, and can a $ cap actually be enforced?
 	model := cfg.Anthropic.Model
 	if cfg.Provider == "openai-compat" {
@@ -239,4 +245,63 @@ func mask(s string) string {
 		return "****"
 	}
 	return s[:4] + "…" + s[len(s)-4:]
+}
+
+// webChecks reports the state of web_search and web_fetch.
+//
+// Off is a pass, not a warning: off is the default and a perfectly good place
+// to stay. On, it names each setting that widens what a web page could do, so
+// the operator sees the combination they chose rather than discovering it.
+func webChecks(cfg config.Config, pol *policy.Engine) []check {
+	mode := pol.WebMode()
+	if mode == "deny" {
+		return []check{{"web tools", true, false, "off (policy.web_mode=deny): web_search and web_fetch are not offered to the model"}}
+	}
+	var out []check
+
+	hosts := "any public host"
+	if n := len(cfg.Web.AllowHosts); n > 0 {
+		hosts = fmt.Sprintf("%d allowlisted host(s)", n)
+	}
+	if n := len(cfg.Web.DenyHosts); n > 0 {
+		hosts += fmt.Sprintf(", %d denied", n)
+	}
+	out = append(out, check{"web tools", true, false, fmt.Sprintf("web_mode=%s, web_fetch may read %s", mode, hosts)})
+
+	switch prov := strings.ToLower(strings.TrimSpace(cfg.Web.Search.Provider)); {
+	case prov == "":
+		out = append(out, check{"web search", true, true, "no provider set (web.search.provider): web_fetch works, web_search is not offered"})
+	case prov == "brave" && cfg.Web.Search.APIKey == "":
+		out = append(out, check{"web search", false, false, "provider is brave but no API key is set (web.search.api_key or GCRAB_BRAVE_API_KEY): web_search is not offered"})
+	default:
+		capNote := "no daily search cap"
+		if cfg.Web.Search.DailySearches > 0 {
+			capNote = fmt.Sprintf("%d searches/day (fail-closed)", cfg.Web.Search.DailySearches)
+		}
+		key := ""
+		if cfg.Web.Search.APIKey != "" {
+			key = ", key present (" + mask(cfg.Web.Search.APIKey) + ")"
+		}
+		out = append(out, check{"web search", true, cfg.Web.Search.DailySearches == 0,
+			fmt.Sprintf("%s%s, %s, $%.4f per search counted toward limits.daily_usd", prov, key, capNote, cfg.Web.Search.SearchUSD())})
+	}
+
+	// A fetch is also a way to send: the URL carries whatever the model puts
+	// in it. In allow mode with no host list, nobody sees that URL first.
+	if mode == "allow" && len(cfg.Web.AllowHosts) == 0 {
+		out = append(out, check{"web exposure", true, true,
+			"web_mode=allow with no web.allow_hosts: the agent can request any public URL unasked, and a URL can carry data out. Use web_mode=ask, or list the hosts it needs."})
+	}
+	// The taint rule holds exec and remember to ask for the rest of a turn
+	// that saw web content. It does not follow content into later turns, so
+	// the durable-write and command gates should not be on allow at all.
+	if pol.MemoryMode() == "allow" {
+		out = append(out, check{"web + memory", true, true,
+			"memory_mode=allow with web on: within a turn that read the web, remember is held to ask, but a later turn is not. Set policy.memory_mode=ask."})
+	}
+	if tools.ExecCompiledIn() && pol.ExecMode() == "allow" {
+		out = append(out, check{"web + exec", true, true,
+			"exec_mode=allow with web on: within a turn that read the web, exec is held to ask, but a later turn is not. Set policy.exec_mode=ask."})
+	}
+	return out
 }

@@ -177,6 +177,30 @@ func (e *Engine) CheckMemory() (Decision, string) {
 	}
 }
 
+// CheckWeb decides whether a web tool (web_search, web_fetch) may run.
+//
+// The default is Deny, unlike memory: a config that never mentions web_mode
+// must not find its agent on the network after an upgrade. Which hosts may be
+// fetched is a separate rule (web.allow_hosts / deny_hosts) enforced by the
+// fetcher on every hop; this is only the mode.
+func (e *Engine) CheckWeb() (Decision, string) {
+	switch strings.ToLower(strings.TrimSpace(e.cfg.WebMode)) {
+	case "allow":
+		return Allow, "policy.web_mode=allow"
+	case "ask":
+		return Ask, "policy.web_mode=ask"
+	default:
+		return Deny, "policy.web_mode=deny"
+	}
+}
+
+// WebMode reports the effective web policy, resolving the empty value to its
+// default (deny).
+func (e *Engine) WebMode() string {
+	d, _ := e.CheckWeb()
+	return string(d)
+}
+
 // CheckExec decides whether a shell command may run.
 //
 // The deny backstop applies in EVERY mode including "allow"; there is no

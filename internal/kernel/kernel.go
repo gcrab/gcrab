@@ -155,6 +155,12 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 	defsTokens := ctxbudget.EstimateTokens(summarizeDefs(defs))
 	var finalText string
 	var msgIn, msgOut int // token usage accumulated across this message's turns
+	// tainted flips, once, when a tool result marked Untrusted (web content)
+	// enters this message's tool loop. From then on every tool call in the
+	// loop runs under tools.WithTaint, which holds exec and remember to "ask".
+	// It is kernel state, set from the tool's own result: nothing the model
+	// writes can clear it.
+	tainted := false
 	for turn := 0; ; turn++ {
 		if turn >= k.cfg.Agent.MaxToolTurns {
 			_ = elog.Append(eventlog.Error, "max tool turns reached", nil)
@@ -268,7 +274,11 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 				map[string]any{"tool": tu.Name, "id": tu.ID}); err != nil {
 				return "", err
 			}
-			res := k.tools.RunWith(ctx, tu.Name, tu.Input, ap, memNS)
+			runCtx := ctx
+			if tainted {
+				runCtx = tools.WithTaint(ctx)
+			}
+			res := k.tools.RunWith(runCtx, tu.Name, tu.Input, ap, memNS)
 			status := "ok"
 			if res.IsError {
 				status = "error"
@@ -276,6 +286,12 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 			meta := map[string]any{"tool": tu.Name, "status": status, "id": tu.ID}
 			for mk, mv := range res.Meta {
 				meta[mk] = mv
+			}
+			if res.Untrusted {
+				// Recorded on the result itself, so a replay shows exactly
+				// which result tainted the turn.
+				meta["untrusted"] = true
+				tainted = true
 			}
 			// Policy decisions carry the tool-call id so a replay can tie an
 			// approval to the exact command it authorised.
@@ -323,6 +339,28 @@ func summarizeDefs(defs []provider.ToolDef) string {
 // and replay: the command for exec, the path for file tools, the note for
 // remember, and a compact key=value list otherwise.
 func summarizeToolInput(name string, input map[string]any) string {
+	// Summarize the call that will RUN. A model may reach web_fetch as
+	// "fetch" with {"link": ...}; summarizing the raw call would log an empty
+	// line before the request and leave the URL to the result's metadata,
+	// which is written only afterwards. The log line that precedes an
+	// outbound request must already say where it is going.
+	if canon, norm, _ := tools.NormalizeCall(name, input); canon != name || len(norm) == len(input) {
+		if s := summarizeCanonical(canon, norm); s != "" {
+			return s
+		}
+	}
+	parts := make([]string, 0, len(input))
+	for k, v := range input {
+		parts = append(parts, fmt.Sprintf("%s=%v", k, v))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, " ")
+}
+
+// summarizeCanonical renders one of gcrab's own tools by its canonical
+// arguments, or "" when name is not one of them (or the argument is absent),
+// in which case the caller falls back to a key=value list.
+func summarizeCanonical(name string, input map[string]any) string {
 	str := func(k string) string {
 		if v, ok := input[k].(string); ok {
 			return v
@@ -342,14 +380,15 @@ func summarizeToolInput(name string, input map[string]any) string {
 		return p
 	case "remember":
 		return str("note")
-	default:
-		parts := make([]string, 0, len(input))
-		for k, v := range input {
-			parts = append(parts, fmt.Sprintf("%s=%v", k, v))
+	case "web_fetch":
+		if off, ok := input["offset"]; ok && off != nil && str("url") != "" {
+			return fmt.Sprintf("%s (offset %v)", str("url"), off)
 		}
-		sort.Strings(parts)
-		return strings.Join(parts, " ")
+		return str("url")
+	case "web_search":
+		return str("query")
 	}
+	return ""
 }
 
 func logTrims(elog *eventlog.Log, trims []ctxbudget.Trim) {

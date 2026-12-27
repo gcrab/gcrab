@@ -52,6 +52,16 @@ func (r *Registry) runExec(ctx context.Context, command string, ap policy.Approv
 	// operatorReason names the matched rule: it goes to the event log and the
 	// approval prompt. modelReason is vague on purpose — naming the rule that
 	// tripped would give the model a bypass oracle to iterate against.
+	action := "exec"
+	// The taint rule: exec_mode=allow means "run what the model asks for",
+	// and that stops being the operator's intent once a web page has had the
+	// chance to do the asking. The deny backstop has already run above; this
+	// only ever moves allow to ask, never the other way.
+	if decision == policy.Allow && Tainted(ctx) {
+		decision = policy.Ask
+		operatorReason += "; escalated to ask: untrusted web content entered this turn"
+		action = taintedAction("exec")
+	}
 	meta := map[string]any{"decision": string(decision), "reason": operatorReason}
 
 	switch decision {
@@ -61,9 +71,12 @@ func (r *Registry) runExec(ctx context.Context, command string, ap policy.Approv
 		if ap == nil {
 			meta["decision"] = "denied_no_approver"
 			meta["reason"] = "exec_mode=ask but no operator approval channel is available"
+			if action != "exec" {
+				meta["reason"] = operatorReason + ", but no operator approval channel is available"
+			}
 			return Result{Content: "Command requires operator approval, but no approval channel is available.", IsError: true, Meta: meta}
 		}
-		if !ap.Approve("exec", command) {
+		if !ap.Approve(action, command) {
 			meta["decision"] = "denied_by_operator"
 			return Result{Content: "Command was not approved by the operator.", IsError: true, Meta: meta}
 		}

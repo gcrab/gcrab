@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -117,5 +118,84 @@ func TestHuman(t *testing.T) {
 		if got := human(in); got != want {
 			t.Errorf("human(%d) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// Web searches are billed per request, so they get the same kind of brake as
+// tokens: refused BEFORE the search that would cross the cap.
+func TestSearchCapHaltsAndPersists(t *testing.T) {
+	dir := t.TempDir()
+	l := New(dir, "some-unknown-local-model", Limits{})
+	for i := 0; i < 3; i++ {
+		if ok, reason := l.ReserveSearch(0, 3); !ok {
+			t.Fatalf("search %d should fit under a cap of 3: %s", i+1, reason)
+		}
+	}
+	if ok, reason := l.ReserveSearch(0, 3); ok || reason == "" {
+		t.Error("the 4th search must be refused with a reason")
+	}
+	if l.Searches() != 3 {
+		t.Errorf("Searches() = %d, want 3 (a refused search is not counted)", l.Searches())
+	}
+	// A restart must not hand the day's searches back.
+	l2 := New(dir, "some-unknown-local-model", Limits{})
+	if l2.Searches() != 3 {
+		t.Errorf("after restart Searches() = %d, want 3", l2.Searches())
+	}
+	if ok, _ := l2.ReserveSearch(0, 3); ok {
+		t.Error("a restart reset the search cap")
+	}
+	// 0 means no count cap.
+	if ok, _ := l2.ReserveSearch(0, 0); !ok {
+		t.Error("dailyCap=0 should mean no count cap")
+	}
+}
+
+// A search's price counts toward the same daily dollar cap as model calls,
+// and is enforced even when the MODEL has no known price.
+func TestSearchSpendCountsTowardDollarCap(t *testing.T) {
+	dir := t.TempDir()
+	l := New(dir, "some-unknown-local-model", Limits{DailyUSD: 0.012})
+	if l.Priced() {
+		t.Fatal("test wants an unpriced model")
+	}
+	for i := 0; i < 2; i++ { // $0.005 each
+		if ok, reason := l.ReserveSearch(0.005, 0); !ok {
+			t.Fatalf("search %d should fit under $0.012: %s", i+1, reason)
+		}
+	}
+	if ok, reason := l.ReserveSearch(0.005, 0); ok {
+		t.Error("the search that would cross the dollar cap must be refused")
+	} else if !strings.Contains(reason, "daily spend cap") {
+		t.Errorf("reason = %q", reason)
+	}
+	if _, usd, _, _ := l.Status(); usd < 0.0099 || usd > 0.0101 {
+		t.Errorf("day USD = %v, want 0.01", usd)
+	}
+
+	// And with a priced model, searches and tokens share the one total.
+	dir2 := t.TempDir()
+	lp := New(dir2, "claude-sonnet-4-6", Limits{DailyUSD: 0.02})
+	if ok, _ := lp.ReserveSearch(0.015, 0); !ok {
+		t.Fatal("first search should fit")
+	}
+	// 1000 output tokens of sonnet is $0.015: with $0.015 already spent on a
+	// search, that call would cross $0.02.
+	if ok, _ := lp.Allow("s", 0, 1000); ok {
+		t.Error("search spend must count against the cap that model calls are checked against")
+	}
+
+	// The ledger file from before this field existed still loads.
+	dir3 := t.TempDir()
+	today := New(dir3, "m", Limits{}).day
+	if err := os.WriteFile(filepath.Join(dir3, "ledger.json"), []byte(`{"day":"`+today+`","tokens":10,"usd":0.5}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := New(dir3, "m", Limits{})
+	if old.Searches() != 0 {
+		t.Errorf("legacy ledger: Searches() = %d", old.Searches())
+	}
+	if tok, usd, _, _ := old.Status(); tok != 10 || usd != 0.5 {
+		t.Errorf("legacy ledger: tokens=%d usd=%v", tok, usd)
 	}
 }

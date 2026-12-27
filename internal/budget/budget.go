@@ -50,10 +50,11 @@ type Ledger struct {
 
 	nowUTC func() time.Time // injectable clock for tests
 
-	day       string
-	dayTokens int
-	dayUSD    float64
-	session   map[string]*spend
+	day         string
+	dayTokens   int
+	dayUSD      float64
+	daySearches int // paid web searches today
+	session     map[string]*spend
 }
 
 type spend struct {
@@ -62,9 +63,10 @@ type spend struct {
 }
 
 type dayFile struct {
-	Day    string  `json:"day"`
-	Tokens int     `json:"tokens"`
-	USD    float64 `json:"usd"`
+	Day      string  `json:"day"`
+	Tokens   int     `json:"tokens"`
+	USD      float64 `json:"usd"`
+	Searches int     `json:"searches,omitempty"`
 }
 
 // New builds a ledger for a model. dataDir is where the daily file lives.
@@ -106,7 +108,7 @@ func (l *Ledger) loadDay() {
 	}
 	var df dayFile
 	if json.Unmarshal(b, &df) == nil && df.Day == today {
-		l.dayTokens, l.dayUSD = df.Tokens, df.USD
+		l.dayTokens, l.dayUSD, l.daySearches = df.Tokens, df.USD, df.Searches
 	}
 	// A stale day (df.Day != today) is intentionally ignored → resets at midnight.
 }
@@ -115,7 +117,7 @@ func (l *Ledger) loadDay() {
 func (l *Ledger) rollDay() {
 	today := l.nowUTC().Format("2006-01-02")
 	if today != l.day {
-		l.day, l.dayTokens, l.dayUSD = today, 0, 0
+		l.day, l.dayTokens, l.dayUSD, l.daySearches = today, 0, 0, 0
 	}
 }
 
@@ -166,9 +168,47 @@ func (l *Ledger) Record(session string, inTok, outTok int) {
 	l.persist()
 }
 
+// ReserveSearch is the brake for web searches, which cost money per request
+// rather than per token. It checks the caps and, if the search fits, counts
+// it — in one step, so two concurrent turns cannot both take the last one.
+//
+// usd is the price of one search (0 for a provider that charges nothing);
+// dailyCap is the most searches allowed per UTC day (0 = no count cap).
+//
+// The search is counted when it is RESERVED, before the request is made. A
+// request that then fails may not have been billed, so the meter can read
+// high. That is the same choice the token estimate makes, for the same
+// reason: a cap that can under-count is not a cap.
+//
+// The dollar check does not depend on the model having a known price, unlike
+// Allow: a search's price is known even when the model's is not.
+func (l *Ledger) ReserveSearch(usd float64, dailyCap int) (bool, string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.rollDay()
+	if dailyCap > 0 && l.daySearches+1 > dailyCap {
+		return false, fmt.Sprintf("daily web search cap reached (%d of %d used)", l.daySearches, dailyCap)
+	}
+	if usd > 0 && l.limits.DailyUSD > 0 && l.dayUSD+usd > l.limits.DailyUSD {
+		return false, fmt.Sprintf("daily spend cap reached ($%.2f used of $%.2f)", l.dayUSD, l.limits.DailyUSD)
+	}
+	l.daySearches++
+	l.dayUSD += usd
+	l.persist()
+	return true, ""
+}
+
+// Searches returns how many web searches were counted today.
+func (l *Ledger) Searches() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.rollDay()
+	return l.daySearches
+}
+
 // persist writes the daily total atomically. Caller holds mu.
 func (l *Ledger) persist() {
-	df := dayFile{Day: l.day, Tokens: l.dayTokens, USD: l.dayUSD}
+	df := dayFile{Day: l.day, Tokens: l.dayTokens, USD: l.dayUSD, Searches: l.daySearches}
 	b, err := json.Marshal(df)
 	if err != nil {
 		return
