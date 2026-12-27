@@ -24,6 +24,9 @@ type stallConn struct {
 	r        *io.PipeReader
 	w        *io.PipeWriter
 	okWrites int
+	// answerInit makes the conn reply to an initialize request after it
+	// has been written.
+	answerInit bool
 
 	mu      sync.Mutex
 	writes  [][]byte
@@ -44,6 +47,12 @@ func (c *stallConn) Write(p []byte) (int, error) {
 	if n < c.okWrites {
 		c.writes = append(c.writes, append([]byte(nil), p...))
 		c.mu.Unlock()
+		// Answer initialize only once the request has been written, as a
+		// real server would. Answering up front let the reply race the
+		// request, and the test then blocked the wrong write.
+		if c.answerInit && strings.Contains(string(p), `"method":"initialize"`) {
+			go func() { _, _ = c.w.Write([]byte(initReply)) }()
+		}
 		return len(p), nil
 	}
 	c.mu.Unlock()
@@ -98,7 +107,10 @@ const initReply = `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-
 // server that answered initialize and then stopped reading held Start, and
 // with it gcrab's start-up, for as long as the server lived.
 func TestInitializeDoesNotBlockOnAServerThatStopsReading(t *testing.T) {
-	conn := newStallConn(1, func(w io.Writer) { _, _ = w.Write([]byte(initReply)) })
+	// One write gets through (the initialize request); the next one, the
+	// notification that completes the handshake, blocks.
+	conn := newStallConn(1, func(io.Writer) {})
+	conn.answerInit = true
 	c := NewClient(conn)
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
