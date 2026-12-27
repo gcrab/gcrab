@@ -80,3 +80,39 @@ func TestOversizedPromptIsRefusedWithoutAsking(t *testing.T) {
 		t.Errorf("asked %d, ran %d; want 0 and 0", len(rec.details()), tool.count())
 	}
 }
+
+// opaque wraps a Tool WITHOUT implementing Unwrapper, which is what an
+// embedder writes if they miss the interface. The harness then cannot see the
+// built-in inside, so bind never runs on it and MemoryMode is never attached.
+// Cursor's review asked whether that fails open — whether an unbound remember
+// writes regardless of MemoryMode. It does not: builtin.Run refuses a remember
+// that is not bound, before checkMemory and its mode switch are reached. This
+// test holds that door shut, because the zero value of memMode is "" and the
+// mode switch treats an unrecognised mode as allow.
+type opaque struct{ harness.Tool }
+
+func TestUnbindableRememberRefusesInsteadOfWriting(t *testing.T) {
+	for _, mode := range []string{"", "allow", "ask", "deny"} {
+		t.Run("MemoryMode="+mode, func(t *testing.T) {
+			rec := &recorder{ok: true}
+			a := newAgent(t, harness.Options{
+				Provider: &scripted{calls: []harness.ToolUse{
+					callWith("remember", map[string]any{"note": "owls are nocturnal"}),
+				}},
+				Tools:      []harness.Tool{opaque{harness.RememberTool()}},
+				Approver:   rec,
+				MemoryMode: mode,
+			})
+			out, err := a.Handle(context.Background(), "s", "hi")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out, "owls are nocturnal") {
+				t.Errorf("an unbound remember wrote the note anyway: %q", out)
+			}
+			if len(rec.details()) != 0 {
+				t.Errorf("an unbound remember asked for approval: %q", rec.details())
+			}
+		})
+	}
+}

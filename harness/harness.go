@@ -22,6 +22,7 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -403,6 +404,11 @@ const maxApprovalValue = 400
 // the CLI and Telegram approvers accept.
 const maxApprovalDetail = 1500
 
+// incompleteNotice is appended when any part of a call could not be rendered
+// in full. It counts toward maxApprovalDetail like everything else in the
+// prompt.
+const incompleteNotice = " — cannot be shown in full, so it cannot be approved; check it with `gcrab replay` and run it deliberately if you mean to"
+
 // describeCall renders a tool call for a human deciding whether to allow it,
 // and reports whether every argument could be shown in full.
 //
@@ -439,13 +445,21 @@ func describeCall(name string, input map[string]any, reason string) (string, boo
 	for _, k := range keys {
 		v, ok := input[k].(string)
 		if !ok {
-			// JSON, not %v: nested newlines must not reach the prompt raw.
-			raw, err := json.Marshal(input[k])
-			if err != nil {
+			// JSON, not %v: a nested newline must not reach the prompt raw.
+			// SetEscapeHTML(false) because the %q below is what escapes
+			// control and bidi characters; leaving json's HTML escaping on
+			// too turns a nested `a && b > c` into `a \\u0026\\u0026 b
+			// \\u003e c` in the prompt, which an approver has to decode by
+			// hand to see what they are approving.
+			var buf bytes.Buffer
+			enc := json.NewEncoder(&buf)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(input[k]); err != nil {
 				complete = false
-				raw = []byte("<unrenderable>")
+				v = "<unrenderable>"
+			} else {
+				v = strings.TrimSuffix(buf.String(), "\n")
 			}
-			v = string(raw)
 		}
 		if len(k) > maxApprovalValue {
 			complete = false
@@ -473,15 +487,28 @@ func describeCall(name string, input map[string]any, reason string) (string, boo
 	if reason != "" {
 		quoted = " — " + strconv.Quote(reason)
 	}
-	if size := len(call) + len(quoted); size > maxApprovalDetail {
+
+	// Bound the whole rendered prompt, the incomplete notice included. The
+	// notice is part of what an approver would have to read, so a prompt that
+	// only fits without it does not fit.
+	notice := ""
+	if !complete {
+		notice = incompleteNotice
+	}
+	if size := len(call) + len(notice) + len(quoted); size > maxApprovalDetail {
 		complete = false
+		notice = incompleteNotice
 		sum := sha256.Sum256([]byte(call + quoted))
+		// The tool name is the embedder's, not the model's, but bound it here
+		// too so the summary itself cannot breach the limit it exists to keep.
+		shownName := name
+		if len(shownName) > maxApprovalValue {
+			nsum := sha256.Sum256([]byte(name))
+			shownName = fmt.Sprintf("<tool name of %d bytes; sha256:%x>", len(name), nsum[:8])
+		}
 		call = fmt.Sprintf("%s <%d arguments, %d bytes rendered, too large to display; sha256:%x>",
-			name, len(keys), size, sum[:8])
+			shownName, len(keys), size, sum[:8])
 		quoted = ""
 	}
-	if !complete {
-		call += " — cannot be shown in full, so it cannot be approved; check it with `gcrab replay` and run it deliberately if you mean to"
-	}
-	return call + quoted, complete
+	return call + notice + quoted, complete
 }

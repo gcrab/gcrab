@@ -7,8 +7,17 @@ import "regexp"
 // positive here silently mangles an agent's memory, so the patterns are
 // narrow on purpose and anything they miss is caught by review, not by
 // widening them until they bite ordinary prose.
-// The Telegram pattern has no word-boundary anchors: in ".../bot123456789:AA..."
-// there is no boundary before the digits, and a token may end in "-".
+//
+// None of these patterns carries a word-boundary anchor, and that is
+// deliberate. `\b` needs a word/non-word transition, so a leading `\b` stops
+// the pattern matching a token glued to a word character — GOOGLE_API_KEY_AIza…,
+// or the digits in ".../bot123456789:AA…" — and a trailing `\b` stops it
+// matching a token that ends in a character `\b` does not count as a word
+// character, such as a Google key ending in "-" before a space. Those are the
+// shapes a credential actually takes in an exported config or a chat log, and
+// a miss leaves a live key in the imported memory while the report says none
+// was found. The length floors, not the boundaries, are what keep these off
+// ordinary prose; TestCredentialPatternsLeaveOrdinaryTextAlone holds that line.
 var credentialPatterns = []struct {
 	kind string
 	re   *regexp.Regexp
@@ -16,16 +25,16 @@ var credentialPatterns = []struct {
 	{"openrouter key", regexp.MustCompile(`sk-or-v1-[A-Za-z0-9]{32,}`)},
 	{"anthropic key", regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]{32,}`)},
 	{"openai project key", regexp.MustCompile(`sk-proj-[A-Za-z0-9_-]{32,}`)},
-	{"github token", regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{36,}\b`)},
-	{"github token", regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{36,}\b`)},
-	{"google api key", regexp.MustCompile(`\bAIza[A-Za-z0-9_-]{35}\b`)},
-	{"aws access key id", regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
+	{"github token", regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{36,}`)},
+	{"github token", regexp.MustCompile(`github_pat_[A-Za-z0-9_]{36,}`)},
+	{"google api key", regexp.MustCompile(`AIza[A-Za-z0-9_-]{35}`)},
+	{"aws access key id", regexp.MustCompile(`AKIA[0-9A-Z]{16}`)},
 	{"telegram bot token", regexp.MustCompile(`[0-9]{8,10}:AA[A-Za-z0-9_-]{33,}`)},
-	{"slack token", regexp.MustCompile(`\bxox[abprs]-[A-Za-z0-9-]{10,}\b`)},
+	{"slack token", regexp.MustCompile(`xox[abprs]-[A-Za-z0-9-]{10,}`)},
 	// Legacy OpenAI keys have no vendor infix: "sk-" and 48 alphanumerics. It
 	// runs after the sk-or-/sk-ant-/sk-proj- patterns, whose matches are
 	// already gone by then, and the length floor keeps it off ordinary words.
-	{"openai key", regexp.MustCompile(`\bsk-[A-Za-z0-9]{40,}\b`)},
+	{"openai key", regexp.MustCompile(`sk-[A-Za-z0-9]{40,}`)},
 	// A private key is the whole block, not its first line. Matching only the
 	// BEGIN marker left the key body in the imported text with a notice above
 	// it saying the key had been removed.
