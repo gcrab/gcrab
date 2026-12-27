@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/gcrab/gcrab/internal/config"
 	"github.com/gcrab/gcrab/internal/memory"
@@ -18,6 +19,27 @@ type builtin struct {
 	reg       *tools.Registry
 	bound     bool
 	memMode   string // "allow" | "ask" | "deny"; set by bind
+}
+
+// Unwrapper is implemented by a wrapper around a Tool (logging, metrics,
+// timeouts). A wrapper of a built-in MUST implement it; without it the harness
+// treats the wrapper as a custom tool and skips normalisation and MemoryMode.
+type Unwrapper interface{ Unwrap() Tool }
+
+// asBuiltin follows Unwrap until it finds one of gcrab's own tools. The depth
+// limit stops a wrapper that returns itself from looping forever.
+func asBuiltin(t Tool) (*builtin, bool) {
+	for i := 0; i < 16 && t != nil; i++ {
+		if b, ok := t.(*builtin); ok {
+			return b, true
+		}
+		u, ok := t.(Unwrapper)
+		if !ok {
+			break
+		}
+		t = u.Unwrap()
+	}
+	return nil, false
 }
 
 // ReadFileTool is gcrab's read_file, jailed to workspace: paths are relative,
@@ -111,7 +133,8 @@ func (b *builtin) checkMemory(input map[string]any, ap Approver) (res Result, me
 		_, norm, _ := tools.NormalizeCall("remember", input)
 		note, _ := norm["note"].(string)
 		meta = map[string]any{"memory_reason": "MemoryMode=ask"}
-		if len(note) > maxApprovalValue {
+		shown := strconv.Quote(note)
+		if len(note) > maxApprovalValue || len(shown) > maxApprovalDetail {
 			meta["memory_decision"] = "ask_refused_undisplayable"
 			return Result{Content: "remember: refused — the note is too long to show in full, so it cannot be approved.",
 				IsError: true, Meta: meta}, nil, false
@@ -121,7 +144,7 @@ func (b *builtin) checkMemory(input map[string]any, ap Approver) (res Result, me
 			return Result{Content: "remember: requires approval, but no approver is available.",
 				IsError: true, Meta: meta}, nil, false
 		}
-		if !ap.Approve("remember", note) {
+		if !ap.Approve("remember", shown) {
 			meta["memory_decision"] = "ask_refused"
 			return Result{Content: "remember: not approved.", IsError: true, Meta: meta}, nil, false
 		}

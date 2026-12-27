@@ -22,11 +22,14 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/gcrab/gcrab/internal/budget"
@@ -271,7 +274,7 @@ func newToolSet(list []Tool, gate Gate, mem *memory.Store, memMax int, memMode s
 		if _, dup := s.tools[name]; dup {
 			return nil, fmt.Errorf("harness: tool %q is listed twice", name)
 		}
-		if b, ok := t.(*builtin); ok {
+		if b, ok := asBuiltin(t); ok {
 			b.bind(mem, memMax, memMode)
 		}
 		s.order = append(s.order, name)
@@ -299,7 +302,7 @@ func (s *toolSet) RunWith(ctx context.Context, name string, input map[string]any
 	resolved := name
 	if _, ok := s.tools[resolved]; !ok {
 		if canon, _, _ := tools.NormalizeCall(name, input); canon != name {
-			if _, ok := s.tools[canon].(*builtin); ok {
+			if _, ok := asBuiltin(s.tools[canon]); ok {
 				resolved = canon
 			}
 		}
@@ -325,7 +328,7 @@ func (s *toolSet) RunWith(ctx context.Context, name string, input map[string]any
 	// tool receives exactly what the model sent, and so do its gate and
 	// approver.
 	shimmed := resolved != name
-	if _, ok := t.(*builtin); ok {
+	if _, ok := asBuiltin(t); ok {
 		var rewrote bool
 		_, input, rewrote = tools.NormalizeCall(resolved, input)
 		shimmed = shimmed || rewrote
@@ -397,6 +400,15 @@ func memNSFrom(ctx context.Context) string {
 // maxApprovalValue bounds one rendered argument value in an approval prompt.
 const maxApprovalValue = 400
 
+// maxApprovalDetail bounds the whole rendered prompt, matching the 1,500 bytes
+// the CLI and Telegram approvers accept.
+const maxApprovalDetail = 1500
+
+// incompleteNotice is appended when any part of a call could not be rendered
+// in full. It counts toward maxApprovalDetail like everything else in the
+// prompt.
+const incompleteNotice = " — cannot be shown in full, so it cannot be approved; check it with `gcrab replay` and run it deliberately if you mean to"
+
 // describeCall renders a tool call for a human deciding whether to allow it,
 // and reports whether every argument could be shown in full.
 //
@@ -433,7 +445,21 @@ func describeCall(name string, input map[string]any, reason string) (string, boo
 	for _, k := range keys {
 		v, ok := input[k].(string)
 		if !ok {
-			v = fmt.Sprintf("%v", input[k])
+			// JSON, not %v: a nested newline must not reach the prompt raw.
+			// SetEscapeHTML(false) because the %q below is what escapes
+			// control and bidi characters; leaving json's HTML escaping on
+			// too turns a nested `a && b > c` into `a \\u0026\\u0026 b
+			// \\u003e c` in the prompt, which an approver has to decode by
+			// hand to see what they are approving.
+			var buf bytes.Buffer
+			enc := json.NewEncoder(&buf)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(input[k]); err != nil {
+				complete = false
+				v = "<unrenderable>"
+			} else {
+				v = strings.TrimSuffix(buf.String(), "\n")
+			}
 		}
 		if len(k) > maxApprovalValue {
 			complete = false
@@ -449,22 +475,40 @@ func describeCall(name string, input map[string]any, reason string) (string, boo
 				k, len(v), sum[:8]))
 			continue
 		}
-		if ok {
-			parts = append(parts, fmt.Sprintf("%q=%q", k, v))
-		} else {
-			parts = append(parts, fmt.Sprintf("%q=%s", k, v))
-		}
+		// %q also escapes bidi and zero-width characters, which JSON leaves as is.
+		parts = append(parts, fmt.Sprintf("%q=%q", k, v))
 	}
 
 	call := name
 	if len(parts) > 0 {
 		call += " " + strings.Join(parts, " ")
 	}
-	if !complete {
-		call += " — cannot be shown in full, so it cannot be approved; check it with `gcrab replay` and run it deliberately if you mean to"
-	}
+	quoted := ""
 	if reason != "" {
-		call += " — " + reason
+		quoted = " — " + strconv.Quote(reason)
 	}
-	return call, complete
+
+	// Bound the whole rendered prompt, the incomplete notice included. The
+	// notice is part of what an approver would have to read, so a prompt that
+	// only fits without it does not fit.
+	notice := ""
+	if !complete {
+		notice = incompleteNotice
+	}
+	if size := len(call) + len(notice) + len(quoted); size > maxApprovalDetail {
+		complete = false
+		notice = incompleteNotice
+		sum := sha256.Sum256([]byte(call + quoted))
+		// The tool name is the embedder's, not the model's, but bound it here
+		// too so the summary itself cannot breach the limit it exists to keep.
+		shownName := name
+		if len(shownName) > maxApprovalValue {
+			nsum := sha256.Sum256([]byte(name))
+			shownName = fmt.Sprintf("<tool name of %d bytes; sha256:%x>", len(name), nsum[:8])
+		}
+		call = fmt.Sprintf("%s <%d arguments, %d bytes rendered, too large to display; sha256:%x>",
+			shownName, len(keys), size, sum[:8])
+		quoted = ""
+	}
+	return call + notice + quoted, complete
 }

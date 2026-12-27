@@ -744,7 +744,7 @@ func TestMemoryModeGatesRemember(t *testing.T) {
 	if out.IsError || !strings.Contains(sys, "likes owls") {
 		t.Errorf("ask approved: note was not written (outcome %+v)", out)
 	}
-	if got := rec.details(); len(got) != 1 || got[0] != "likes owls" {
+	if got := rec.details(); len(got) != 1 || got[0] != `"likes owls"` {
 		t.Errorf("the approver must be shown the note itself, got %q", got)
 	}
 
