@@ -4,7 +4,11 @@ import "context"
 
 // Taint is how gcrab contains untrusted content once it is in the prompt.
 //
-// A frame around web text asks the model to treat it as data. That is a
+// Untrusted content is anything a third party shaped: a web page, search
+// results, or what an MCP server returned (the page its browser rendered, the
+// issue someone else filed).
+//
+// A frame around such text asks the model to treat it as data. That is a
 // request, and the threat model assumes the model may not honour it. So the
 // kernel also keeps a fact the model cannot influence: whether a result
 // marked Untrusted has entered this turn. Once one has, the two tools that
@@ -15,6 +19,9 @@ import "context"
 //     reach an operator, not a shell;
 //   - remember, because a note is re-injected into every later turn, which
 //     would let one page leave standing orders behind.
+//
+// MCP tools are held the same way, unless the operator marked their server
+// allow_after_untrusted (see mcp.go).
 //
 // With no approver available the call is refused. The escalation is one-way
 // and lasts until the turn ends: nothing the model says un-taints a turn.
@@ -42,5 +49,5 @@ func Tainted(ctx context.Context) bool {
 // because of the taint rule, so "why am I being asked? exec is on allow" has
 // an answer in the prompt itself.
 func taintedAction(tool string) string {
-	return tool + " (asked because web content entered this turn)"
+	return tool + " (asked because untrusted content entered this turn)"
 }

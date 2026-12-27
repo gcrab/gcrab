@@ -59,7 +59,7 @@ func (r *Registry) runExec(ctx context.Context, command string, ap policy.Approv
 	// only ever moves allow to ask, never the other way.
 	if decision == policy.Allow && Tainted(ctx) {
 		decision = policy.Ask
-		operatorReason += "; escalated to ask: untrusted web content entered this turn"
+		operatorReason += "; escalated to ask: untrusted content entered this turn"
 		action = taintedAction("exec")
 	}
 	meta := map[string]any{"decision": string(decision), "reason": operatorReason}

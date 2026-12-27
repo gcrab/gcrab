@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/gcrab/gcrab/internal/config"
 	"github.com/gcrab/gcrab/internal/ctxbudget"
 	"github.com/gcrab/gcrab/internal/eventlog"
+	"github.com/gcrab/gcrab/internal/mcp"
 	"github.com/gcrab/gcrab/internal/memory"
 	"github.com/gcrab/gcrab/internal/policy"
 	"github.com/gcrab/gcrab/internal/tools"
@@ -108,6 +110,12 @@ func Run() (string, bool) {
 	// Web tools: are they on, and if so, is the configuration one the operator
 	// would choose with the trade-offs in front of them?
 	for _, c := range webChecks(cfg, pol) {
+		add(c.name, c.ok, c.warn, c.msg)
+	}
+
+	// MCP servers: static checks only. doctor never starts one; `gcrab mcp
+	// list` does, when the operator asks.
+	for _, c := range mcpChecks(cfg, pol) {
 		add(c.name, c.ok, c.warn, c.msg)
 	}
 
@@ -309,6 +317,117 @@ func webChecks(cfg config.Config, pol *policy.Engine) []check {
 	if tools.ExecCompiledIn() && pol.ExecMode() == "allow" {
 		out = append(out, check{"web + exec", false, true,
 			"exec_mode=allow with web on: within a turn that read the web, exec is held to ask, but a later turn is not. Set policy.exec_mode=ask."})
+	}
+	return out
+}
+
+// unpinnedPackage returns the argument that makes a server's launch command
+// fetch "whatever is newest", or "". It knows two shapes: any argument ending
+// in @latest, and a package handed to npx or bunx with no @version at all.
+func unpinnedPackage(command string, args []string) string {
+	for _, a := range append([]string{command}, args...) {
+		if strings.HasSuffix(a, "@latest") {
+			return a
+		}
+	}
+	switch filepath.Base(command) {
+	case "npx", "bunx":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			// The first non-flag argument is the package. A scoped name
+			// starts with @, so a version shows as an @ after the first byte.
+			if len(a) > 0 && !strings.Contains(a[1:], "@") {
+				return a
+			}
+			break
+		}
+	}
+	return ""
+}
+
+// mcpChecks reports the state of the MCP servers without starting any.
+//
+// Starting a server means running a program, and `gcrab doctor` is the
+// command an operator runs to find out what a config would do. So the checks
+// here read the config and the filesystem only. What a server actually
+// offers is `gcrab mcp list`.
+func mcpChecks(cfg config.Config, pol *policy.Engine) []check {
+	mode := pol.MCPMode()
+	n := len(cfg.MCP.Servers)
+	if mode == "deny" {
+		msg := "off (policy.mcp_mode=deny): no MCP server is started and no external tool is offered"
+		if n > 0 {
+			msg = fmt.Sprintf("off (policy.mcp_mode=deny): %d server(s) configured, none started", n)
+		}
+		return []check{{"external tools", true, false, msg}}
+	}
+	if n == 0 {
+		return []check{{"external tools", false, true, "mcp_mode=" + mode + " but mcp.servers is empty: nothing to offer"}}
+	}
+	if !mcp.CanSpawn {
+		return []check{{"external tools", false, false,
+			"mcp_mode=" + mode + " but this build cannot start a process (-tags=noexec): MCP servers will not run"}}
+	}
+	out := []check{{"external tools", true, false, fmt.Sprintf("mcp_mode=%s, %d server(s); run `gcrab mcp list` to see what each offers", mode, n)}}
+
+	names := make([]string, 0, n)
+	for name := range cfg.MCP.Servers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	anyAfterUntrusted := false
+	for _, name := range names {
+		s := cfg.MCP.Servers[name]
+		label := "external tools: " + name
+		if _, found, checked := mcp.FindProgram(s.Command); checked && !found {
+			out = append(out, check{label, false, false, fmt.Sprintf("command %q was not found or is not executable: the server will not start", s.Command)})
+			continue
+		}
+		if len(s.Tools) == 0 {
+			out = append(out, check{label, false, true, "no tools listed (mcp.servers." + name + ".tools): the server starts but nothing of it is offered"})
+			continue
+		}
+		var notes []string
+		warn := false
+		if s.Pin == "" {
+			warn = true
+			notes = append(notes, "tool definitions are not pinned (set .pin from `gcrab mcp list`), so a server update can change what the model is told")
+		}
+		if a := unpinnedPackage(s.Command, s.Args); a != "" {
+			warn = true
+			notes = append(notes, "runs "+a+" with no fixed version: every start may run different code; name a version")
+		}
+		if s.AllowAfterUntrusted {
+			anyAfterUntrusted = true
+		}
+		msg := fmt.Sprintf("%d tool(s) allowlisted", len(s.Tools))
+		if len(notes) > 0 {
+			msg += "; " + strings.Join(notes, "; ")
+		}
+		out = append(out, check{label, !warn, warn, msg})
+	}
+
+	if mode == "allow" {
+		out = append(out, check{"external tools exposure", false, true,
+			"mcp_mode=allow: calls run without asking until third-party content enters the turn. Use mcp_mode=ask unless every allowlisted tool is one you would let the model use unasked."})
+		if anyAfterUntrusted {
+			out = append(out, check{"external tools exposure", false, true,
+				"a server is marked allow_after_untrusted: content it or the web returns can steer its tools with nobody asked. Keep that server isolated (no logged-in profiles, limited origins)."})
+		}
+	}
+	// The same cross-turn gap the web checks describe. Said once: if web is
+	// on, webChecks has already said it.
+	if pol.WebMode() == "deny" {
+		if pol.MemoryMode() == "allow" {
+			out = append(out, check{"external tools + memory", false, true,
+				"memory_mode=allow with external tools on: within a turn that saw their output, remember is held to ask, but a later turn is not. Set policy.memory_mode=ask."})
+		}
+		if tools.ExecCompiledIn() && pol.ExecMode() == "allow" {
+			out = append(out, check{"external tools + exec", false, true,
+				"exec_mode=allow with external tools on: within a turn that saw their output, exec is held to ask, but a later turn is not. Set policy.exec_mode=ask."})
+		}
 	}
 	return out
 }

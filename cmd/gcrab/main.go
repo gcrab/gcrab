@@ -10,16 +10,19 @@
 //	gcrab sessions  list sessions
 //	gcrab budget    show today's spend and the configured caps
 //	gcrab migrate   import an existing OpenClaw/Hermes install
+//	gcrab mcp       start the configured MCP servers and list their tools
 //	gcrab version   print version
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -28,9 +31,11 @@ import (
 	"github.com/gcrab/gcrab/internal/budget"
 	"github.com/gcrab/gcrab/internal/channel"
 	"github.com/gcrab/gcrab/internal/config"
+	"github.com/gcrab/gcrab/internal/ctxbudget"
 	"github.com/gcrab/gcrab/internal/doctor"
 	"github.com/gcrab/gcrab/internal/eventlog"
 	"github.com/gcrab/gcrab/internal/kernel"
+	"github.com/gcrab/gcrab/internal/mcp"
 	"github.com/gcrab/gcrab/internal/memory"
 	"github.com/gcrab/gcrab/internal/migrate"
 	"github.com/gcrab/gcrab/internal/policy"
@@ -75,6 +80,8 @@ func main() {
 		cmdMigrate()
 	case "verify":
 		cmdVerify()
+	case "mcp":
+		cmdMCP()
 	case "version":
 		fmt.Println("gcrab", version)
 	default:
@@ -106,6 +113,7 @@ usage: gcrab <command>
   budget    show today's spend and the configured caps
   migrate   import an OpenClaw/Hermes install: gcrab migrate <dir> [--from auto|openclaw|hermes] [--dry-run] [--force]
   verify    check the event-log hash chain for tampering: gcrab verify [session]
+  mcp       start the configured MCP servers and list their tools: gcrab mcp list | show <server>
   version   print version
   help      show this help`)
 }
@@ -167,6 +175,7 @@ func buildKernel(cfg config.Config, approver policy.Approver) *kernel.Kernel {
 	reg := tools.NewRegistry(cfg.Agent, pol, approver, mem)
 	led := newLedger(cfg)
 	enableWeb(cfg, pol, reg, led)
+	enableMCP(cfg, pol, reg)
 	// A dollar cap can only be enforced if a price is known for the model.
 	if cfg.Limits.DailyUSD > 0 && !led.Priced() {
 		log.Printf("gcrab: limits.daily_usd is set but no price is known for %q — the DOLLAR cap is inert. "+
@@ -222,6 +231,242 @@ func enableWeb(cfg config.Config, pol *policy.Engine, reg *tools.Registry, led *
 	}
 }
 
+// atExit holds clean-up to run when a command returns: today, stopping MCP
+// servers. A server also exits by itself when gcrab's end of its stdin
+// closes, so a gcrab that dies without running these does not strand one.
+var atExit []func()
+
+func runAtExit() {
+	for _, f := range atExit {
+		f()
+	}
+	atExit = nil
+}
+
+// mcpServerDir is the directory one MCP server runs in.
+//
+// It is deliberately NOT the agent workspace. write_file can put anything in
+// the workspace without asking anyone, and a launcher such as npx looks in
+// its working directory first: a model that wrote node_modules/<package>
+// there would have its own code run as "the server" at the next start. So
+// each server gets a directory of its own under the data directory, which
+// the file tools cannot reach and exec cannot name. Files a server writes by
+// relative path (a saved page, a download) land there, out of read_file's
+// reach, so they do not come back into a later turn unmarked.
+func mcpServerDir(cfg config.Config, name string) string {
+	return filepath.Join(cfg.DataDir, "mcp", name)
+}
+
+// mcpServerConfigs turns the config block into what the MCP host runs,
+// creating each server's directory. A server whose directory cannot be
+// created is given a directory that does not exist, so it fails to start and
+// says why, rather than starting somewhere else.
+func mcpServerConfigs(cfg config.Config) []mcp.ServerConfig {
+	var out []mcp.ServerConfig
+	for name, s := range cfg.MCP.Servers {
+		dir := mcpServerDir(cfg, name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			log.Printf("gcrab: mcp server %q: cannot create its directory %s: %v", name, dir, err)
+		}
+		out = append(out, mcp.ServerConfig{
+			Name:                name,
+			Spec:                mcp.Spec{Command: s.Command, Args: s.Args, Env: s.Env, Dir: dir},
+			Tools:               s.Tools,
+			Pin:                 s.Pin,
+			AllowAfterUntrusted: s.AllowAfterUntrusted,
+			StartTimeout:        time.Duration(s.StartTimeoutSeconds) * time.Second,
+			CallTimeout:         time.Duration(s.TimeoutSeconds) * time.Second,
+		})
+	}
+	return out
+}
+
+// enableMCP starts the configured MCP servers and attaches their allowlisted
+// tools when policy.mcp_mode turns them on. In deny (the default) nothing is
+// started: a config that lists servers does not run them until the operator
+// also says the agent may use them.
+func enableMCP(cfg config.Config, pol *policy.Engine, reg *tools.Registry) {
+	if pol.MCPMode() == "deny" || len(cfg.MCP.Servers) == 0 {
+		return
+	}
+	if !mcp.CanSpawn {
+		log.Printf("gcrab: mcp.servers is configured, but this build cannot start a process (-tags=noexec). No external tool is offered.")
+		return
+	}
+	host := mcp.NewHost(version, mcpServerConfigs(cfg))
+	atExit = append(atExit, host.Close)
+	for _, st := range host.Start(context.Background()) {
+		switch {
+		case st.Err != nil:
+			log.Printf("gcrab: mcp server %q is not available: %v", st.Name, st.Err)
+			if st.StderrTail != "" {
+				log.Printf("gcrab: mcp server %q stderr: %s", st.Name, st.StderrTail)
+			}
+		default:
+			log.Printf("gcrab: mcp server %q ready: %d tool(s) offered, fingerprint %s", st.Name, st.Offered, st.Fingerprint)
+			if len(st.Missing) > 0 {
+				log.Printf("gcrab: mcp server %q does not have these allowlisted tools: %s", st.Name, strings.Join(st.Missing, ", "))
+			}
+		}
+	}
+	reg.EnableMCP(host)
+
+	// Tool definitions ride along on every request. Say so when they take a
+	// large share of the context budget, because the symptom otherwise is an
+	// agent that mysteriously forgets the conversation.
+	before := defsTokens(reg, false)
+	after := defsTokens(reg, true)
+	if budgetTok := cfg.Agent.ContextBudgetTokens; after > budgetTok/2 {
+		log.Printf("gcrab: tool definitions take about %d of the %d-token context budget (%d from MCP servers). "+
+			"Allowlist fewer tools or raise agent.context_budget_tokens.", after, budgetTok, after-before)
+	}
+}
+
+// defsTokens estimates what the registry's tool definitions cost per request.
+// withMCP=false leaves the MCP tools out, to show their share.
+func defsTokens(reg *tools.Registry, withMCP bool) int {
+	var kept []provider.ToolDef
+	for _, d := range reg.Defs() {
+		if !withMCP && strings.HasPrefix(d.Name, "mcp_") {
+			continue
+		}
+		kept = append(kept, d)
+	}
+	b, _ := json.Marshal(kept)
+	return ctxbudget.EstimateTokens(string(b))
+}
+
+// cmdMCP is `gcrab mcp list` and `gcrab mcp show <server>`: start the
+// configured servers, as the operator, and print what they offer.
+//
+// It works in every mcp_mode, deny included. Looking at a server is how an
+// operator decides what to allowlist and what fingerprint to pin, and that
+// has to be possible before the agent is allowed anywhere near it.
+func cmdMCP() {
+	sub := ""
+	if len(os.Args) >= 3 {
+		sub = os.Args[2]
+	}
+	if sub != "list" && !(sub == "show" && len(os.Args) == 4) {
+		fmt.Fprintln(os.Stderr, "usage: gcrab mcp list            start each configured server and list its tools\n"+
+			"       gcrab mcp show <server>   print the offered tools' descriptions and schemas")
+		os.Exit(2)
+	}
+	cfg := mustLoad()
+	if len(cfg.MCP.Servers) == 0 {
+		fmt.Println("no MCP servers configured (mcp.servers in " + config.Path() + ")")
+		return
+	}
+	if !mcp.CanSpawn {
+		fmt.Fprintln(os.Stderr, "this build cannot start a process (-tags=noexec), so MCP servers cannot run.")
+		os.Exit(1)
+	}
+	cfgs := mcpServerConfigs(cfg)
+	if sub == "show" {
+		var one []mcp.ServerConfig
+		for _, c := range cfgs {
+			if c.Name == os.Args[3] {
+				one = append(one, c)
+			}
+		}
+		if len(one) == 0 {
+			fmt.Fprintf(os.Stderr, "no MCP server named %q in the config\n", os.Args[3])
+			os.Exit(1)
+		}
+		cfgs = one
+	}
+	// The pin is compared below, not by the host: with a mismatching pin the
+	// host would offer nothing, and this command would then print a new
+	// fingerprint to paste without showing the definitions it stands for.
+	for i := range cfgs {
+		cfgs[i].Pin = ""
+	}
+	host := mcp.NewHost(version, cfgs)
+	defer host.Close()
+	statuses := host.Start(context.Background())
+	offered := host.Tools()
+
+	mode := policy.New(cfg.Policy, cfg.DataDir).MCPMode()
+	fmt.Printf("gcrab mcp (policy.mcp_mode=%s", mode)
+	if mode == "deny" {
+		fmt.Print(": the agent is offered none of this until you change it")
+	}
+	fmt.Println(")")
+	failed := false
+	for _, st := range statuses {
+		sc := cfg.MCP.Servers[st.Name]
+		fmt.Printf("\n%s    %s\n", st.Name, strings.Join(append([]string{sc.Command}, sc.Args...), " "))
+		if st.Info.Name != "" {
+			fmt.Printf("  server says   %s %s (protocol %s)\n", st.Info.Name, st.Info.Version, st.Info.ProtocolVersion)
+		}
+		if st.Err != nil {
+			failed = true
+			fmt.Printf("  NOT AVAILABLE %v\n", st.Err)
+			if st.StderrTail != "" {
+				fmt.Printf("  stderr        %s\n", st.StderrTail)
+			}
+		}
+		var yes, no []mcp.ToolReport
+		for _, r := range st.Reports {
+			if r.Offered {
+				yes = append(yes, r)
+			} else {
+				no = append(no, r)
+			}
+		}
+		fmt.Printf("  offered       %d\n", len(yes))
+		for _, r := range yes {
+			fmt.Printf("    %s\n", r.Name)
+		}
+		if len(no) > 0 {
+			fmt.Printf("  not offered   %d\n", len(no))
+			for _, r := range no {
+				fmt.Printf("    %-34s %s\n", r.Name, r.Reason)
+			}
+		}
+		if len(st.Missing) > 0 {
+			fmt.Printf("  allowlisted but not on the server: %s\n", strings.Join(st.Missing, ", "))
+		}
+		if st.Fingerprint != "" && len(yes) > 0 {
+			pin := "not pinned: set mcp.servers." + st.Name + ".pin to this value to refuse any change"
+			switch {
+			case sc.Pin != "" && strings.EqualFold(sc.Pin, st.Fingerprint):
+				pin = "matches the pin"
+			case sc.Pin != "":
+				pin = "DOES NOT MATCH the pin " + sc.Pin + ": the agent is offered nothing from this server. Read the definitions with `gcrab mcp show " + st.Name + "` before changing the pin"
+				failed = true
+			}
+			fmt.Printf("  fingerprint   %s\n                (%s)\n", st.Fingerprint, pin)
+		}
+		var defs []provider.ToolDef
+		for _, t := range offered {
+			if t.Server == st.Name {
+				defs = append(defs, provider.ToolDef{Name: t.FullName, Description: "[external tool, server " + t.Server + "] " + t.Description, InputSchema: t.InputSchema})
+			}
+		}
+		if len(defs) > 0 {
+			b, _ := json.Marshal(defs)
+			fmt.Printf("  cost          about %d tokens on every request (context budget: %d)\n",
+				ctxbudget.EstimateTokens(string(b)), cfg.Agent.ContextBudgetTokens)
+		}
+		if sub == "show" {
+			fmt.Println("\n  What the model is told about each offered tool. This text is the server's;")
+			fmt.Println("  read it before you pin it.")
+			for _, t := range offered {
+				if t.Server != st.Name {
+					continue
+				}
+				schema, _ := json.MarshalIndent(t.InputSchema, "    ", "  ")
+				fmt.Printf("\n  %s\n    %s\n    %s\n", t.FullName, t.Description, schema)
+			}
+		}
+	}
+	if failed {
+		host.Close()
+		os.Exit(1)
+	}
+}
+
 func modelName(cfg config.Config) string {
 	if cfg.Provider == "openai-compat" {
 		return cfg.OpenAI.Model
@@ -270,10 +515,12 @@ func cmdChat() {
 	// the kernel, avoiding a struct copy of a type holding live state.
 	cli := &channel.CLI{}
 	k := buildKernel(cfg, cli)
+	defer runAtExit()
 	cli.Attach(k)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := cli.Run(ctx); err != nil && ctx.Err() == nil {
+		runAtExit() // log.Fatal skips deferred calls
 		log.Fatal(err)
 	}
 }
@@ -293,6 +540,7 @@ func cmdRun() {
 	// no global one. This also removes the old init dance (*tg = *New(...)),
 	// which copied a struct containing a live mutex and map.
 	k := buildKernel(cfg, nil)
+	defer runAtExit()
 	tg := channel.NewTelegram(cfg.Telegram, k, cfg.DataDir)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -301,6 +549,7 @@ func cmdRun() {
 	// Run blocks until ctx is cancelled and waits for in-flight handlers, so a
 	// SIGTERM during an approved exec still gets its result written to the log.
 	if err := tg.Run(ctx); err != nil && ctx.Err() == nil {
+		runAtExit() // log.Fatal skips deferred calls
 		log.Fatal(err)
 	}
 	log.Println("gcrab stopped.")

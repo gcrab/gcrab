@@ -141,7 +141,7 @@ func TestWebContentTaintsTheRestOfTheTurn(t *testing.T) {
 		t.Fatalf("operator was asked %d times (%q), want %d", len(ap.actions), ap.actions, want)
 	}
 	for _, a := range ap.actions {
-		if !strings.Contains(a, "web content") {
+		if !strings.Contains(a, "untrusted content") {
 			t.Errorf("approval prompt %q does not say why it is being asked", a)
 		}
 	}

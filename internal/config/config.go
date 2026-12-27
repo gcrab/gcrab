@@ -7,13 +7,16 @@
 package config
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
+	"github.com/gcrab/gcrab/internal/mcp"
 	"github.com/gcrab/gcrab/internal/web"
 )
 
@@ -45,6 +48,11 @@ type Config struct {
 	// Web configures the web tools (web_search, web_fetch). They are offered
 	// to the model only when policy.web_mode is "ask" or "allow".
 	Web WebConfig `json:"web"`
+
+	// MCP configures Model Context Protocol servers: other programs whose
+	// tools the agent may call. They are started, and their tools offered,
+	// only when policy.mcp_mode is "ask" or "allow".
+	MCP MCPConfig `json:"mcp"`
 
 	// DataDir holds sessions, event logs, and memory. Default: ~/.gcrab
 	DataDir string `json:"data_dir"`
@@ -111,6 +119,48 @@ func (w WebSearchConfig) SearchUSD() float64 {
 		return 5.00 / 1000
 	}
 	return 0
+}
+
+// MCPConfig lists the MCP servers gcrab may start. Whether any of them runs
+// is policy.mcp_mode; this block says which, and which of their tools.
+type MCPConfig struct {
+	// Servers is keyed by a short name (lowercase letters, digits, hyphens).
+	// A server's tools are offered to the model as mcp__<name>__<tool>.
+	Servers map[string]MCPServerConfig `json:"servers"`
+}
+
+// MCPServerConfig is one server: a program gcrab starts and talks to over
+// its stdin and stdout.
+type MCPServerConfig struct {
+	// Command is the program to run: a name found on PATH or an absolute
+	// path. It is run directly, not through a shell, with Args as its
+	// arguments, in a directory of its own under the data directory (never
+	// the agent workspace, which the model can write to).
+	Command string   `json:"command"`
+	Args    []string `json:"args"`
+	// Env is added to a minimal environment (PATH, HOME, locale). gcrab's
+	// own environment, API keys included, is never passed on.
+	Env map[string]string `json:"env"`
+	// Tools is the allowlist: the server's tools the agent may be offered,
+	// by the server's own names. Empty means none. `gcrab mcp list` shows
+	// what a server has.
+	Tools []string `json:"tools"`
+	// Pin, when set, is the fingerprint the allowlisted tools' definitions
+	// must have (printed by `gcrab mcp list`). A server whose names,
+	// descriptions or schemas no longer match is not offered at all.
+	Pin string `json:"pin"`
+	// AllowAfterUntrusted lets this server's tools keep running unasked, in
+	// mcp_mode=allow, after third-party content has entered the turn. The
+	// default (false) holds them to "ask" from that point, like exec. A
+	// browser needs this to be usable in allow mode, since every page it
+	// reads is third-party content; it also means a page can steer it.
+	AllowAfterUntrusted bool `json:"allow_after_untrusted"`
+	// TimeoutSeconds bounds one tool call (default 60). A server that does
+	// not answer in time is stopped and started fresh on the next call.
+	TimeoutSeconds int `json:"timeout_seconds"`
+	// StartTimeoutSeconds bounds start-up: launch, handshake and reading
+	// the tool list (default 30).
+	StartTimeoutSeconds int `json:"start_timeout_seconds"`
 }
 
 type AnthropicConfig struct {
@@ -181,6 +231,14 @@ type PolicyConfig struct {
 	// In "allow" they run unasked; pair that with web.allow_hosts, because a
 	// fetch is also a way to SEND (a URL can carry data in its query string).
 	WebMode string `json:"web_mode"`
+	// MCPMode governs tools from MCP servers: "deny" | "ask" | "allow".
+	// Default "deny": no server is started and no tool of theirs is offered.
+	//
+	// In "ask" the operator approves each call, shown with its arguments in
+	// full. In "allow" calls run unasked until third-party content enters
+	// the turn; from then on they are held to "ask" unless the server is
+	// marked allow_after_untrusted.
+	MCPMode string `json:"mcp_mode"`
 	// ExecTimeoutSeconds kills runaway commands.
 	ExecTimeoutSeconds int `json:"exec_timeout_seconds"`
 	// DenySubstrings always block, in every backend, regardless of mode.
@@ -243,6 +301,7 @@ func Default() Config {
 			ExecMode:           "ask",
 			MemoryMode:         "allow",
 			WebMode:            "deny",
+			MCPMode:            "deny",
 			ExecTimeoutSeconds: 60,
 			DenySubstrings:     DefaultDenySubstrings,
 		},
@@ -266,6 +325,7 @@ func Default() Config {
 			Search:         WebSearchConfig{DailySearches: 30},
 			TimeoutSeconds: 20,
 		},
+		MCP:     MCPConfig{Servers: map[string]MCPServerConfig{}},
 		DataDir: filepath.Join(home, ".gcrab"),
 	}
 }
@@ -446,6 +506,15 @@ func (c *Config) Validate() error {
 	if c.Web.Search.DailySearches < 0 || c.Web.Search.USDPer1K < 0 || c.Web.TimeoutSeconds < 0 {
 		return fmt.Errorf("web.search.daily_searches, web.search.usd_per_1k and web.timeout_seconds must be >= 0")
 	}
+	// An empty value means a config written before mcp_mode existed: deny.
+	switch c.Policy.MCPMode {
+	case "", "deny", "ask", "allow":
+	default:
+		return fmt.Errorf("policy.mcp_mode must be deny|ask|allow, got %q", c.Policy.MCPMode)
+	}
+	if err := c.MCP.validate(); err != nil {
+		return err
+	}
 	if c.Agent.ContextBudgetTokens < 1000 {
 		return fmt.Errorf("agent.context_budget_tokens too small (min 1000)")
 	}
@@ -489,6 +558,77 @@ func (c *Config) Validate() error {
 	if c.Limits.DailyUSD < 0 || c.Limits.DailyTokens < 0 || c.Limits.SessionUSD < 0 ||
 		c.Limits.SessionTokens < 0 || c.Limits.InputUSDPerMTok < 0 || c.Limits.OutputUSDPerMTok < 0 {
 		return fmt.Errorf("limits.* must be >= 0")
+	}
+	return nil
+}
+
+// MaxMCPServers bounds how many MCP servers one gcrab runs. Each is a
+// long-lived process, and each tool it contributes is sent with every request.
+const MaxMCPServers = 8
+
+var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// validate checks the MCP block. It is checked in every mode, deny included:
+// a typo should surface when the config is written, not on the day the
+// operator turns MCP on.
+func (m MCPConfig) validate() error {
+	if len(m.Servers) > MaxMCPServers {
+		return fmt.Errorf("mcp.servers has %d entries; the limit is %d", len(m.Servers), MaxMCPServers)
+	}
+	for name, s := range m.Servers {
+		at := "mcp.servers." + name
+		if !mcp.ValidServerName(name) {
+			return fmt.Errorf("mcp.servers key %q is not a valid server name: use 1-24 lowercase letters, digits or hyphens, starting with a letter or digit", name)
+		}
+		if strings.TrimSpace(s.Command) == "" {
+			return fmt.Errorf("%s.command is empty", at)
+		}
+		if strings.ContainsRune(s.Command, 0) {
+			return fmt.Errorf("%s.command contains a NUL byte", at)
+		}
+		// A relative path would be resolved against the server's working
+		// directory, which is not where the operator was standing when they
+		// wrote the config. Name the program on PATH, or give the full path.
+		if strings.ContainsAny(s.Command, `/\`) && !filepath.IsAbs(s.Command) {
+			return fmt.Errorf("%s.command %q is a relative path: use a program name found on PATH or an absolute path", at, s.Command)
+		}
+		for _, a := range s.Args {
+			if strings.ContainsRune(a, 0) {
+				return fmt.Errorf("%s.args contains a NUL byte", at)
+			}
+		}
+		for k, v := range s.Env {
+			if !envKeyRe.MatchString(k) {
+				return fmt.Errorf("%s.env key %q is not a valid environment variable name", at, k)
+			}
+			if strings.ContainsRune(v, 0) {
+				return fmt.Errorf("%s.env.%s contains a NUL byte", at, k)
+			}
+		}
+		if len(s.Tools) > mcp.MaxToolsPerServer {
+			return fmt.Errorf("%s.tools lists %d tools; the limit is %d", at, len(s.Tools), mcp.MaxToolsPerServer)
+		}
+		seen := map[string]bool{}
+		for _, t := range s.Tools {
+			if !mcp.ValidToolName(t) {
+				return fmt.Errorf("%s.tools entry %q is not a tool name gcrab can offer (letters, digits, _ and -, at most 64)", at, t)
+			}
+			if len(mcp.FullName(name, t)) > 64 {
+				return fmt.Errorf("%s.tools entry %q is too long: %q is over the 64 bytes a model provider accepts", at, t, mcp.FullName(name, t))
+			}
+			if seen[t] {
+				return fmt.Errorf("%s.tools lists %q twice", at, t)
+			}
+			seen[t] = true
+		}
+		if p := s.Pin; p != "" {
+			if b, err := hex.DecodeString(p); err != nil || len(b) != 32 {
+				return fmt.Errorf("%s.pin must be the 64-character fingerprint printed by `gcrab mcp list`", at)
+			}
+		}
+		if s.TimeoutSeconds < 0 || s.TimeoutSeconds > 600 || s.StartTimeoutSeconds < 0 || s.StartTimeoutSeconds > 600 {
+			return fmt.Errorf("%s.timeout_seconds and start_timeout_seconds must be 0..600", at)
+		}
 	}
 	return nil
 }
