@@ -43,8 +43,15 @@ What gcrab does **not** defend:
   working directory, not a jail. The boundary is `exec_mode` + the backstop +
   your approval. Container and SSH backends are planned for v0.5.
 - **The event log is not tamper-evident against an attacker who already has
-  filesystem access.** Sequence numbers detect loss, not forgery. Hash-chained
-  events are a v1.0 item.
+  filesystem access.** Records *are* hash-chained: each carries the SHA-256 of
+  the previous line and `gcrab verify` names the first record where the chain
+  breaks. But the chain is unkeyed and lives in the same file it protects, so
+  anyone who can rewrite that file can recompute it. It catches accidental
+  corruption, truncation, reordering and careless edits — not a motivated
+  attacker with write access. A log written before chaining, or one whose
+  `prev` fields have all been stripped, is reported as `unchained` rather than
+  tampered. Signing, or anchoring the chain outside the data directory, is a
+  v1.0 item.
 - **gcrab is single-operator.** It is not a multi-tenant boundary. Run one
   instance per trust domain.
 - **Token counts are estimates**, biased high deliberately. The budget is a
