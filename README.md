@@ -142,8 +142,22 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
   "telegram": { "enabled": false, "bot_token": "", "allowed_chat_ids": [], "allowed_user_ids": [] },
   "policy": {
     "exec_mode": "ask",                 // deny | ask | allow
+    "memory_mode": "allow",             // allow | ask | deny, for the remember tool
+    "web_mode": "deny",                 // deny | ask | allow, for web_search and web_fetch
     "exec_timeout_seconds": 60,
     "deny_substrings": ["my-custom-rule"]   // ADDED to the built-ins, never replaces them
+  },
+  "web": {                              // used only when policy.web_mode is ask or allow
+    "search": {
+      "provider": "",                   // "" (no search) | "brave" | "searxng"
+      "api_key": "",                    // brave only; or GCRAB_BRAVE_API_KEY
+      "base_url": "",                   // required for searxng
+      "daily_searches": 30,             // HALT before exceeding (0 = no count cap)
+      "usd_per_1k": 0                   // price counted toward daily_usd; 0 = provider's list price
+    },
+    "allow_hosts": [],                  // non-empty = the ONLY hosts web_fetch may read
+    "deny_hosts": [],                   // never fetched; wins over allow_hosts
+    "timeout_seconds": 20
   },
   "limits": {
     "daily_usd": 5.00,                  // HALT before crossing $5/day (0 = off)
@@ -159,11 +173,11 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
 
 The spend cap is **fail-closed**: a call whose estimated cost would push the day (or session) over the ceiling is refused *before* it runs, and the turn stops with a clear message. gcrab knows approximate prices for common models (Claude/GPT/GLM/Qwen/…) out of the box; for an unknown model set `input_usd_per_mtok` / `output_usd_per_mtok` to enforce a dollar cap (a token cap always works). `gcrab budget` shows today's spend.
 
-Environment overrides: `GCRAB_CONFIG`, `GCRAB_ANTHROPIC_API_KEY` (or `ANTHROPIC_API_KEY`), `GCRAB_TELEGRAM_BOT_TOKEN`, `GCRAB_PROVIDER`.
+Environment overrides: `GCRAB_CONFIG`, `GCRAB_ANTHROPIC_API_KEY` (or `ANTHROPIC_API_KEY`), `GCRAB_TELEGRAM_BOT_TOKEN`, `GCRAB_PROVIDER`, `GCRAB_BRAVE_API_KEY` (or `BRAVE_API_KEY` when `web.search.provider` is `brave`).
 
 ## Tools
 
-Exactly four. Everything else belongs to MCP (arriving in v0.5).
+Four core tools, always present, plus two web tools that are **off until you turn them on**. Everything else belongs to MCP (arriving in v0.5).
 
 | Tool | Behavior |
 |---|---|
@@ -171,6 +185,38 @@ Exactly four. Everything else belongs to MCP (arriving in v0.5).
 | `read_file` | Workspace-jailed read |
 | `write_file` | Workspace-jailed write |
 | `remember` | Append a dated note as its own file under `memory/<namespace>/` |
+| `web_search` | Search the web through Brave Search or your own SearXNG. Off by default (`policy.web_mode`); daily cap |
+| `web_fetch` | Read a public web page as text. Off by default; public internet only; about 7KB per call, with an offset to read on |
+
+### Web tools
+
+`web_search` and `web_fetch` are not offered to the model at all unless you set `policy.web_mode` to `ask` or `allow`. They are plain HTTP in the same static binary: no browser, no second process, nothing to install. They do not run JavaScript, log in, click or fill in forms; a real browser is a job for an MCP server once the MCP client lands.
+
+```jsonc
+{
+  "policy": { "web_mode": "ask", "memory_mode": "ask" },
+  "web": {
+    "search": { "provider": "brave", "daily_searches": 30 },
+    "allow_hosts": []          // empty = any public host; list hosts to hold the agent to them
+  }
+}
+```
+
+```sh
+export GCRAB_BRAVE_API_KEY=...    # or web.search.api_key in the config
+gcrab doctor                      # shows what is on, and warns about risky combinations
+```
+
+What turning them on does and does not change:
+
+- **The gate is the one exec uses.** `deny` (default), `ask` or `allow`, decided before the call and logged every time. In `ask` you are shown the exact query or the exact URL, in full. A URL too long to show in full is refused, not asked about.
+- **`web_fetch` only reaches the public internet.** http and https on ports 80 and 443. The address is checked when the connection is made, on the IP actually being dialed, so a hostname that resolves to a private address, a redirect to one, and a DNS answer that changes after the check are all refused. Loopback, private and CGNAT ranges, link-local (cloud metadata) and the IPv6 forms that wrap an IPv4 address are blocked. Proxy settings from the environment are ignored.
+- **Host rules.** `web.deny_hosts` are never fetched. A non-empty `web.allow_hosts` is the complete list of hosts that may be. Both cover subdomains and apply to every redirect hop.
+- **What comes back is marked as untrusted.** Page text is reduced to plain text with scripts, comments, navigation menus and elements hidden from a human visitor removed (best effort: text hidden by a stylesheet class cannot be seen), invisible Unicode stripped, and wrapped in a frame whose boundary is random per call, so a page cannot close the frame and speak outside it. This makes a prompt injection less likely to work. It does not make it impossible.
+- **The taint rule is the containment.** Once web content has entered a turn, `exec` and `remember` need your approval for the rest of that turn even if their mode is `allow`, and are refused if there is nobody to ask. The approval prompt says that is why it is asking. The rule lasts for one user message; it does not follow text the agent later writes to a file or repeats in its own reply, so with web on, keep `exec_mode: "ask"` and set `memory_mode: "ask"`.
+- **A fetch can also send.** The URL is whatever the model writes, so in `web_mode: "allow"` with no `allow_hosts`, a model that has been talked round by a page can put text from the conversation, memory or workspace into a URL. gcrab's own API keys are never in the model's context. If that trade is not acceptable, use `ask` or list the hosts.
+- **In `ask`, you approve the URL the model wrote.** If that URL redirects, the redirect is followed (up to 5 hops) under the same address and host rules without asking again. The page comes back labelled with the final URL.
+- **Search has a brake.** `web.search.daily_searches` (default 30, counted per gcrab instance) halts before the search that would exceed it, and each search's price (`web.search.usd_per_1k`; Brave's list price of $5 per 1,000 is built in) counts toward `limits.daily_usd`. `gcrab budget` shows today's count. The counter lives in each instance's data directory, so instances that share one API key each count separately: divide the quota between them. A self-hosted SearXNG (`"provider": "searxng", "base_url": "http://127.0.0.1:8888"`, with JSON output enabled in its settings) costs nothing per search and needs no key.
 
 ## Embedding gcrab in your own program (v0, experimental)
 
@@ -203,16 +249,19 @@ Names may change before v1.
 ## Roadmap
 
 - **Shipped (v0.1 to v0.2.0)** — kernel, event log with `gcrab verify` hash chain, context budget compiler, fail-closed spend cap ($5/day default), policy engine, CLI + Telegram, crash-safe Telegram inbound spool, per-conversation memory, local-model tool-call shim, `gcrab migrate` (OpenClaw and Hermes), versioned config schema with a downgrade path, doctor, replay.
-- **v0.5 (planned)** — MCP client, WhatsApp + Discord (hardened reconnect), cron with token-frugal heartbeats, injection-aware provenance tags on tool output, deterministic session-isolated compaction.
+- **On main, not yet in a release** — `web_search` and `web_fetch`, off by default, with untrusted-content framing and the taint rule.
+- **v0.5 (planned)** — MCP client (the route to a real browser and other outside tools), WhatsApp + Discord (hardened reconnect), cron with token-frugal heartbeats, injection-aware provenance tags on tool output, deterministic session-isolated compaction.
 - **v1.0 (planned)** — LTS branch, upgrade tests, reproducible builds, published threat model, prompt-injection robustness benchmark.
 
 ## What gcrab deliberately does not do
 
-No plugin marketplace. No 20-channel matrix. No browser automation in core. No self-modifying "skills." No hidden background summarization. Boring is the feature.
+No plugin marketplace. No 20-channel matrix. No browser automation in core (`web_fetch` reads a page as text; it is not a browser). No self-modifying "skills." No hidden background summarization. Boring is the feature.
 
 ## FAQ
 
-**What is gcrab?** A small self-hosted AI agent: one Go binary that gives a language model four tools (`exec`, `read_file`, `write_file`, `remember`) behind a policy engine, a hard context budget, a spend cap, and an append-only event log.
+**What is gcrab?** A small self-hosted AI agent: one Go binary that gives a language model four tools (`exec`, `read_file`, `write_file`, `remember`), plus web search and page reading if you turn them on, behind a policy engine, a hard context budget, a spend cap, and an append-only event log.
+
+**Can it search the web or read a page?** Yes, if you turn it on: `policy.web_mode` is `deny` by default. `web_search` uses Brave Search (API key) or your own SearXNG; `web_fetch` reads a public page as text. Neither runs JavaScript or drives a browser. See [Web tools](#web-tools) for what is and is not contained.
 
 **Which models does it work with?** Anthropic's API (`provider: "anthropic"`) or any OpenAI-compatible endpoint (`provider: "openai-compat"`), which covers Ollama, llama.cpp, vLLM and LM Studio. The 8K default context budget is sized for an 8B local model on CPU.
 

@@ -125,3 +125,27 @@ func contains(s, sub string) bool {
 		return false
 	})()
 }
+
+// web_mode defaults to deny, unlike memory_mode: a config that never mentions
+// it must not put the agent on the network.
+func TestCheckWebDefaultsToDeny(t *testing.T) {
+	cases := map[string]Decision{
+		"":       Deny,
+		"deny":   Deny,
+		"ask":    Ask,
+		"allow":  Allow,
+		" ASK ":  Ask,
+		"Allow":  Allow,
+		"yes":    Deny, // an unknown value is not permission
+		"enable": Deny,
+	}
+	for mode, want := range cases {
+		e := New(config.PolicyConfig{WebMode: mode})
+		if got, reason := e.CheckWeb(); got != want || reason == "" {
+			t.Errorf("web_mode=%q: decision=%v reason=%q, want %v", mode, got, reason, want)
+		}
+		if e.WebMode() != string(want) {
+			t.Errorf("web_mode=%q: WebMode()=%q", mode, e.WebMode())
+		}
+	}
+}

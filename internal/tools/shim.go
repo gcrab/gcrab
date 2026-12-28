@@ -11,7 +11,7 @@ import "strings"
 // rejecting genuinely malformed calls cleanly (never crashing on them).
 //
 // The shim is deliberately conservative: it only remaps a curated allowlist of
-// aliases to gcrab's four real tools and their canonical argument keys. Anything
+// aliases to gcrab's own tools and their canonical argument keys. Anything
 // outside the allowlist falls through unchanged to the normal "unknown tool" /
 // "missing argument" errors, so the shim can never mask a real mistake as a
 // different real tool.
@@ -35,6 +35,15 @@ var toolNameAliases = map[string]string{
 	"remember": "remember", "memory": "remember", "note": "remember",
 	"memorize": "remember", "savememory": "remember",
 	"rememberthis": "remember", "takenote": "remember",
+
+	// The web tools. Aliases resolve to the canonical name whether or not the
+	// operator has turned web on; with it off, the canonical tool refuses.
+	"websearch": "web_search", "search": "web_search", "searchweb": "web_search",
+	"internetsearch": "web_search", "googlesearch": "web_search",
+
+	"webfetch": "web_fetch", "fetch": "web_fetch", "fetchurl": "web_fetch",
+	"browse": "web_fetch", "openurl": "web_fetch", "geturl": "web_fetch",
+	"readurl": "web_fetch", "visit": "web_fetch", "webbrowse": "web_fetch",
 }
 
 // argAliases maps, per canonical tool, alias argument keys → canonical key.
@@ -61,6 +70,16 @@ var argAliases = map[string]map[string]string{
 		"text": "note", "memo": "note", "content": "note", "fact": "note",
 		"message": "note", "value": "note", "input": "note",
 	},
+	"web_search": {
+		"q": "query", "search": "query", "text": "query", "keywords": "query",
+		"search_query": "query", "searchquery": "query", "input": "query",
+		"n": "count", "num": "count", "limit": "count", "num_results": "count",
+	},
+	"web_fetch": {
+		"link": "url", "uri": "url", "address": "url", "page": "url",
+		"website": "url", "href": "url", "input": "url",
+		"start": "offset",
+	},
 }
 
 // singleRequiredArg names the sole required key for tools that take exactly one,
@@ -68,9 +87,11 @@ var argAliases = map[string]map[string]string{
 // stray key) still runs, because there is only one thing it could have meant.
 // write_file is intentionally absent — it needs two args, so guessing is unsafe.
 var singleRequiredArg = map[string]string{
-	"exec":      "command",
-	"read_file": "path",
-	"remember":  "note",
+	"exec":       "command",
+	"read_file":  "path",
+	"remember":   "note",
+	"web_search": "query",
+	"web_fetch":  "url",
 }
 
 // normalizeKey lowercases and strips non-alphanumeric characters so "run_command",

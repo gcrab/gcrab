@@ -33,6 +33,10 @@ What gcrab defends:
 | File tools | Jailed to the workspace: lexical containment, no symlink components, `O_NOFOLLOW`. The workspace must be disjoint from the data directory. |
 | Channels | Deny-by-default allowlist; an empty allowlist refuses to start. `allowed_user_ids` gates individuals inside a group. |
 | Memory | Interpolated into the system prompt with its `<memory>` delimiters escaped, so a note cannot close the block and become prompt. Writes are subject to `memory_mode`. |
+| Web tools | Off unless `policy.web_mode` is `ask` or `allow`; in `deny` they are not offered to the model. Every call is gated and logged with its query or URL; in `ask` the operator sees that query or URL in full, and one too long to show is refused. |
+| web_fetch reach | Public internet only: http/https, ports 80 and 443, no credentials in the URL, ASCII only. The address is checked at connect time on the IP being dialed, on every redirect hop, so private, loopback, link-local (cloud metadata), CGNAT and IPv4-in-IPv6 addresses are refused however they were reached, DNS rebinding included. Environment proxies are ignored. `web.deny_hosts` and `web.allow_hosts` apply to every hop. Responses are bounded as they are read. |
+| Untrusted content | Web results reach the model as plain text inside a frame with a per-call random boundary; scripts, comments, attribute-hidden elements and invisible Unicode (zero-width, bidi, TAG block) are removed on a best-effort basis (see below). Error text shown to the model after a request is gcrab's own wording, never the server's. Once such a result enters a turn, `exec` and `remember` are held to `ask` for the rest of that turn regardless of mode, and refused when there is no approver. |
+| Search spend | `web.search.daily_searches` and the search price counted into `limits.daily_usd` are checked before the request; the count is persisted and survives a restart. The search API key is sent only to the configured endpoint and never follows a redirect. |
 | Event log | Append-only and sequence-numbered; each record carries the SHA-256 of the one before it, so `gcrab verify` detects edits, reordering and deletions within the log, and gaps are reported at replay. Write failures abort the turn rather than continuing unlogged. |
 | Secrets | Config enforced at mode 0600 on load; the Telegram bot token is redacted from every logged error. |
 
@@ -52,6 +56,23 @@ What gcrab does **not** defend:
   `prev` fields have all been stripped, is reported as `unchained` rather than
   tampered. Signing, or anchoring the chain outside the data directory, is a
   v1.0 item.
+- **Web content can still mislead the model.** Framing and stripping hidden
+  text lower the odds that a page's instructions are followed; they do not
+  remove them, and text hidden by a stylesheet class or an image is not
+  detected. What gcrab guarantees is narrower: in a turn that has read the web,
+  a command or a memory write does not happen without the operator. That
+  guarantee is per user message. It does not follow content the agent copies
+  into the workspace with `write_file`, or repeats in its own reply, into a
+  later turn. With web on, run `exec_mode: "ask"` and `memory_mode: "ask"`;
+  `gcrab doctor` warns when you do not.
+- **`web_fetch` is an outbound channel.** A URL carries whatever the model
+  puts in it. In `web_mode: "allow"` with no `web.allow_hosts`, a model that a
+  page has talked round can send text from the conversation, memory or
+  workspace to a server of the page's choosing, up to the 1,024-byte URL
+  limit per request. gcrab's API keys and config are not in the model's
+  context and cannot leave this way. Use `ask`, or an allowlist, where that
+  matters. In `ask` mode a redirect from the approved URL is followed without
+  a second question.
 - **gcrab is single-operator.** It is not a multi-tenant boundary. Run one
   instance per trust domain.
 - **Token counts are estimates**, biased high deliberately. The budget is a
@@ -77,7 +98,9 @@ while a binary without `os/exec` linked cannot spawn a process however it is
 configured or talked to. `gcrab doctor` prints which of the two is in force.
 The file tools, memory and channels are unaffected.
 
-Keep `exec_mode: "ask"` unless you have a sandbox around gcrab itself. Set
+Keep `exec_mode: "ask"` unless you have a sandbox around gcrab itself. If you
+turn the web tools on, also set `memory_mode: "ask"`, and give `web.allow_hosts`
+a list if the agent only needs a few sites. Set
 `allowed_user_ids` if the bot is in any group chat.
 
 Consider `memory_mode: "ask"`. Memory is the model's only durable write

@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/gcrab/gcrab/internal/web"
 )
 
 // Config is the root configuration for a gcrab instance.
@@ -40,6 +42,10 @@ type Config struct {
 	// Limits is the fail-closed spend cap (halts before exceeding a ceiling).
 	Limits LimitsConfig `json:"limits"`
 
+	// Web configures the web tools (web_search, web_fetch). They are offered
+	// to the model only when policy.web_mode is "ask" or "allow".
+	Web WebConfig `json:"web"`
+
 	// DataDir holds sessions, event logs, and memory. Default: ~/.gcrab
 	DataDir string `json:"data_dir"`
 
@@ -62,6 +68,49 @@ type LimitsConfig struct {
 	// for known models. Required to enforce a *dollar* cap on an unknown model.
 	InputUSDPerMTok  float64 `json:"input_usd_per_mtok"`
 	OutputUSDPerMTok float64 `json:"output_usd_per_mtok"`
+}
+
+// WebConfig configures web_search and web_fetch. Whether they run at all is
+// policy.web_mode; this block says how.
+type WebConfig struct {
+	Search WebSearchConfig `json:"search"`
+	// AllowHosts, when non-empty, is the COMPLETE list of hosts web_fetch may
+	// read. An entry covers the host and its subdomains ("example.com" covers
+	// "docs.example.com"). Empty means any public host.
+	AllowHosts []string `json:"allow_hosts"`
+	// DenyHosts are never fetched, in any mode. They win over AllowHosts.
+	DenyHosts []string `json:"deny_hosts"`
+	// TimeoutSeconds bounds one fetch or search, redirects included.
+	TimeoutSeconds int `json:"timeout_seconds"`
+}
+
+// WebSearchConfig selects the search provider. An empty Provider means
+// web_search is not offered (web_fetch can still be).
+type WebSearchConfig struct {
+	// Provider: "" (no search), "brave" (Brave Search API, needs a key) or
+	// "searxng" (a SearXNG instance you run, needs base_url, no key).
+	Provider string `json:"provider"`
+	APIKey   string `json:"api_key"`
+	// BaseURL overrides the provider endpoint. Required for searxng.
+	BaseURL string `json:"base_url"`
+	// DailySearches halts web_search before the search that would exceed it
+	// (UTC day, persisted). 0 = no count cap; the dollar cap still applies.
+	DailySearches int `json:"daily_searches"`
+	// USDPer1K is what 1,000 searches cost, counted toward limits.daily_usd.
+	// 0 = the built-in figure for the provider (brave: 5.00, searxng: 0).
+	USDPer1K float64 `json:"usd_per_1k"`
+}
+
+// SearchUSD is the price of one search in dollars: the configured figure, or
+// the provider's list price when none is set.
+func (w WebSearchConfig) SearchUSD() float64 {
+	if w.USDPer1K > 0 {
+		return w.USDPer1K / 1000
+	}
+	if strings.EqualFold(strings.TrimSpace(w.Provider), "brave") {
+		return 5.00 / 1000
+	}
+	return 0
 }
 
 type AnthropicConfig struct {
@@ -124,6 +173,14 @@ type PolicyConfig struct {
 	// stays "allow" because flipping it would make every remember fail
 	// whenever no operator is on the other end of the channel.
 	MemoryMode string `json:"memory_mode"`
+	// WebMode governs web_search and web_fetch: "deny" | "ask" | "allow".
+	// Default "deny": the tools are not offered to the model at all, so an
+	// agent reaches the network only when its operator has said it may.
+	//
+	// In "ask" the operator approves each search and each URL, shown in full.
+	// In "allow" they run unasked; pair that with web.allow_hosts, because a
+	// fetch is also a way to SEND (a URL can carry data in its query string).
+	WebMode string `json:"web_mode"`
 	// ExecTimeoutSeconds kills runaway commands.
 	ExecTimeoutSeconds int `json:"exec_timeout_seconds"`
 	// DenySubstrings always block, in every backend, regardless of mode.
@@ -185,6 +242,7 @@ func Default() Config {
 		Policy: PolicyConfig{
 			ExecMode:           "ask",
 			MemoryMode:         "allow",
+			WebMode:            "deny",
 			ExecTimeoutSeconds: 60,
 			DenySubstrings:     DefaultDenySubstrings,
 		},
@@ -194,7 +252,20 @@ func Default() Config {
 		// criticism gcrab levels at the incumbents. $5/day is deliberately low
 		// enough to stop a runaway overnight and high enough for real use;
 		// raise it in config, and `gcrab doctor` always shows the active cap.
-		Limits:  LimitsConfig{ShowMeter: true, DailyUSD: 5.00},
+		Limits: LimitsConfig{ShowMeter: true, DailyUSD: 5.00},
+		// Off until policy.web_mode says otherwise. The search cap is set
+		// here, not left at 0, for the same reason the spend cap is: a brake
+		// that only exists for operators who went and configured one is not
+		// a default brake.
+		//
+		// 30 a day is about 900 a month, which sits inside the roughly 1,000
+		// searches a month that Brave's standing $5 credit covers. The count
+		// is per gcrab instance: several instances sharing one API key each
+		// get their own 30, so divide the quota between them in config.
+		Web: WebConfig{
+			Search:         WebSearchConfig{DailySearches: 30},
+			TimeoutSeconds: 20,
+		},
 		DataDir: filepath.Join(home, ".gcrab"),
 	}
 }
@@ -308,6 +379,15 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("GCRAB_PROVIDER"); v != "" {
 		c.Provider = v
 	}
+	if v := os.Getenv("GCRAB_BRAVE_API_KEY"); v != "" {
+		c.Web.Search.APIKey = v
+	}
+	// Like the OpenRouter key above: the generic name is only honoured when
+	// the configured provider is the one the key belongs to.
+	if v := os.Getenv("BRAVE_API_KEY"); v != "" && c.Web.Search.APIKey == "" &&
+		strings.EqualFold(strings.TrimSpace(c.Web.Search.Provider), "brave") {
+		c.Web.Search.APIKey = v
+	}
 }
 
 // Validate enforces invariants.
@@ -328,6 +408,43 @@ func (c *Config) Validate() error {
 	case "", "allow", "ask", "deny":
 	default:
 		return fmt.Errorf("policy.memory_mode must be allow|ask|deny, got %q", c.Policy.MemoryMode)
+	}
+	// An empty value means a config written before web_mode existed: deny.
+	switch c.Policy.WebMode {
+	case "", "deny", "ask", "allow":
+	default:
+		return fmt.Errorf("policy.web_mode must be deny|ask|allow, got %q", c.Policy.WebMode)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Web.Search.Provider)) {
+	case "", "brave":
+	case "searxng":
+		if strings.TrimSpace(c.Web.Search.BaseURL) == "" {
+			return fmt.Errorf("web.search.provider is searxng but web.search.base_url is empty")
+		}
+	default:
+		return fmt.Errorf("web.search.provider must be brave, searxng or empty, got %q", c.Web.Search.Provider)
+	}
+	if b := strings.TrimSpace(c.Web.Search.BaseURL); b != "" {
+		if u, err := url.Parse(b); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("web.search.base_url %q is not an http(s) URL", b)
+		}
+	}
+	// A host rule that names no host ("*.", "https://", a typo with a space)
+	// would be dropped on load. For deny_hosts that is a rule silently not
+	// applied; for allow_hosts it can empty the list, and an empty allowlist
+	// means "any host". Refuse the config instead.
+	for _, h := range c.Web.AllowHosts {
+		if web.NormalizeHost(h) == "" {
+			return fmt.Errorf("web.allow_hosts entry %q does not name a host", h)
+		}
+	}
+	for _, h := range c.Web.DenyHosts {
+		if web.NormalizeHost(h) == "" {
+			return fmt.Errorf("web.deny_hosts entry %q does not name a host", h)
+		}
+	}
+	if c.Web.Search.DailySearches < 0 || c.Web.Search.USDPer1K < 0 || c.Web.TimeoutSeconds < 0 {
+		return fmt.Errorf("web.search.daily_searches, web.search.usd_per_1k and web.timeout_seconds must be >= 0")
 	}
 	if c.Agent.ContextBudgetTokens < 1000 {
 		return fmt.Errorf("agent.context_budget_tokens too small (min 1000)")

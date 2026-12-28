@@ -36,6 +36,7 @@ import (
 	"github.com/gcrab/gcrab/internal/policy"
 	"github.com/gcrab/gcrab/internal/provider"
 	"github.com/gcrab/gcrab/internal/tools"
+	"github.com/gcrab/gcrab/internal/web"
 )
 
 // version is the compiled-in fallback; release builds override it via
@@ -165,12 +166,60 @@ func buildKernel(cfg config.Config, approver policy.Approver) *kernel.Kernel {
 	pol := policy.New(cfg.Policy, cfg.DataDir)
 	reg := tools.NewRegistry(cfg.Agent, pol, approver, mem)
 	led := newLedger(cfg)
+	enableWeb(cfg, pol, reg, led)
 	// A dollar cap can only be enforced if a price is known for the model.
 	if cfg.Limits.DailyUSD > 0 && !led.Priced() {
 		log.Printf("gcrab: limits.daily_usd is set but no price is known for %q — the DOLLAR cap is inert. "+
 			"Set limits.input_usd_per_mtok / output_usd_per_mtok, or use limits.daily_tokens.", modelName(cfg))
 	}
 	return kernel.New(cfg, prov, reg, mem, led)
+}
+
+// searchMeter adapts the spend ledger to the web tools' brake: one search at
+// the configured price, under the configured daily count.
+type searchMeter struct {
+	led      *budget.Ledger
+	usd      float64
+	dailyCap int
+}
+
+func (m searchMeter) ReserveSearch() (bool, string) { return m.led.ReserveSearch(m.usd, m.dailyCap) }
+
+// enableWeb attaches web_search and web_fetch when policy.web_mode turns them
+// on. In deny (the default) nothing is built and the registry never learns the
+// tools exist.
+func enableWeb(cfg config.Config, pol *policy.Engine, reg *tools.Registry, led *budget.Ledger) {
+	if pol.WebMode() == "deny" {
+		return
+	}
+	timeout := time.Duration(cfg.Web.TimeoutSeconds) * time.Second
+	fetcher := web.NewFetcher(web.Options{
+		Timeout:    timeout,
+		AllowHosts: cfg.Web.AllowHosts,
+		DenyHosts:  cfg.Web.DenyHosts,
+	})
+	var searcher *web.Searcher
+	if cfg.Web.Search.Provider != "" {
+		s, err := web.NewSearcher(web.SearchOptions{
+			Provider: cfg.Web.Search.Provider,
+			APIKey:   cfg.Web.Search.APIKey,
+			BaseURL:  cfg.Web.Search.BaseURL,
+			Timeout:  timeout,
+		})
+		if err != nil {
+			// Not fatal: web_fetch still works. But say so, or the operator
+			// wonders why the agent never searches.
+			log.Printf("gcrab: web_search is not available: %v", err)
+		} else {
+			searcher = s
+		}
+	}
+	reg.EnableWeb(tools.NewWebBackend(fetcher, searcher), searchMeter{
+		led: led, usd: cfg.Web.Search.SearchUSD(), dailyCap: cfg.Web.Search.DailySearches,
+	})
+	if pol.WebMode() == "allow" && len(cfg.Web.AllowHosts) == 0 {
+		log.Printf("gcrab: policy.web_mode=allow with no web.allow_hosts: the agent may fetch any public URL unasked. Run `gcrab doctor`.")
+	}
 }
 
 func modelName(cfg config.Config) string {
@@ -617,7 +666,8 @@ func cmdVerify() {
 
 func cmdBudget() {
 	cfg := mustLoad()
-	tok, usd, priced, lim := newLedger(cfg).Status()
+	led := newLedger(cfg)
+	tok, usd, priced, lim := led.Status()
 
 	cap0 := func(v float64) string {
 		if v <= 0 {
@@ -642,6 +692,10 @@ func cmdBudget() {
 	fmt.Println()
 	fmt.Printf("  daily cap    tokens=%s  dollars=%s\n", tcap(lim.DailyTokens), cap0(lim.DailyUSD))
 	fmt.Printf("  session cap  tokens=%s  dollars=%s\n", tcap(lim.SessionTokens), cap0(lim.SessionUSD))
+	if policy.New(cfg.Policy).WebMode() != "deny" && cfg.Web.Search.Provider != "" {
+		fmt.Printf("  web search   %d today, cap=%s, $%.4f each (counted in the dollar total)\n",
+			led.Searches(), tcap(cfg.Web.Search.DailySearches), cfg.Web.Search.SearchUSD())
+	}
 	if lim.DailyUSD <= 0 && lim.DailyTokens <= 0 {
 		fmt.Println("\n  no cap set. gcrab won't stop on spend until you set limits.daily_usd")
 		fmt.Println("  (or limits.daily_tokens) in " + config.Path() + ".")

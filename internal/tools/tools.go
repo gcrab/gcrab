@@ -1,7 +1,8 @@
 // Package tools implements gcrab's lean native tool set.
 //
-// v0.1 ships exactly four tools: exec, read_file, write_file, remember.
-// Everything else is the job of MCP servers (v0.5).
+// Four core tools are always present: exec, read_file, write_file, remember.
+// Two web tools, web_search and web_fetch, exist only when the operator turns
+// them on (see web.go). Everything else is the job of MCP servers (v0.5).
 //
 // Two boundaries matter here and both are enforced structurally, not by
 // convention:
@@ -39,6 +40,10 @@ import (
 type Result struct {
 	Content string
 	IsError bool
+	// Untrusted marks a result shaped by a third party (a web page, search
+	// results, or the error a remote server caused). The kernel taints the
+	// rest of the turn when it sees one; see taint.go.
+	Untrusted bool
 	// Meta is written to the event log alongside the result.
 	Meta map[string]any
 }
@@ -49,6 +54,10 @@ type Registry struct {
 	pol      *policy.Engine
 	approver policy.Approver
 	mem      *memory.Store
+
+	// web is nil unless EnableWeb was called; searchMeter is its spend brake.
+	web         WebBackend
+	searchMeter SearchMeter
 
 	// ws is the absolute workspace root. It is symlink-resolved once
 	// wsResolved is true; until then it is absolute but not canonical,
@@ -122,7 +131,9 @@ func (r *Registry) Defs() []provider.ToolDef {
 		return map[string]any{"type": "object", "properties": props, "required": required}
 	}
 	// exec comes from execDefs so a -tags=noexec build offers nothing for it.
-	return append(execDefs(), []provider.ToolDef{
+	// The web tools come from webDefs so they are offered only when the
+	// operator turned them on.
+	defs := append(execDefs(), []provider.ToolDef{
 		{
 			Name:        "read_file",
 			Description: "Read a text file from the agent workspace. Path is relative to the workspace root.",
@@ -139,6 +150,7 @@ func (r *Registry) Defs() []provider.ToolDef {
 			InputSchema: obj(map[string]any{"note": str("The note to remember (one or two sentences)")}, "note"),
 		},
 	}...)
+	return append(defs, r.webDefs()...)
 }
 
 // Run executes a tool call.
@@ -210,7 +222,27 @@ func (r *Registry) dispatch(ctx context.Context, name string, input map[string]a
 		if err != nil {
 			return argErr(err)
 		}
-		return r.remember(memNS, note, ap)
+		return r.remember(ctx, memNS, note, ap)
+	case "web_fetch":
+		u, err := strArg(input, "url")
+		if err != nil {
+			return argErr(err)
+		}
+		offset, err := intArg(input, "offset", 0)
+		if err != nil {
+			return argErr(err)
+		}
+		return r.webFetch(ctx, u, offset, ap)
+	case "web_search":
+		q, err := strArg(input, "query")
+		if err != nil {
+			return argErr(err)
+		}
+		count, err := intArg(input, "count", 0)
+		if err != nil {
+			return argErr(err)
+		}
+		return r.webSearch(ctx, q, count, ap)
 	default:
 		return Result{Content: "unknown tool: " + name, IsError: true}
 	}
@@ -360,12 +392,20 @@ func (r *Registry) writeFile(rel, content string) Result {
 // namespace, so one write made under a prompt injection outlives the content
 // that caused it. The approval detail is the note itself, so an operator in
 // ask mode sees exactly what would be persisted.
-func (r *Registry) remember(ns, note string, ap policy.Approver) Result {
+func (r *Registry) remember(ctx context.Context, ns, note string, ap policy.Approver) Result {
 	if strings.TrimSpace(note) == "" {
 		return Result{Content: "remember: empty note", IsError: true}
 	}
 
 	decision, reason := r.pol.CheckMemory()
+	action := "remember"
+	// The taint rule: once untrusted content is in the turn, a durable write
+	// needs a person. A note outlives the page that asked for it.
+	if decision == policy.Allow && Tainted(ctx) {
+		decision = policy.Ask
+		reason += "; escalated to ask: untrusted web content entered this turn"
+		action = taintedAction("remember")
+	}
 	meta := map[string]any{"decision": string(decision), "reason": reason}
 	switch decision {
 	case policy.Deny:
@@ -374,9 +414,12 @@ func (r *Registry) remember(ns, note string, ap policy.Approver) Result {
 		if ap == nil {
 			meta["decision"] = "denied_no_approver"
 			meta["reason"] = "memory_mode=ask but no operator approval channel is available"
+			if action != "remember" {
+				meta["reason"] = reason + ", but no operator approval channel is available"
+			}
 			return Result{Content: "remember: requires operator approval, but no approval channel is available.", IsError: true, Meta: meta}
 		}
-		if !ap.Approve("remember", note) {
+		if !ap.Approve(action, note) {
 			meta["decision"] = "denied_by_operator"
 			return Result{Content: "remember: not approved by the operator.", IsError: true, Meta: meta}
 		}
