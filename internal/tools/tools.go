@@ -2,7 +2,9 @@
 //
 // Four core tools are always present: exec, read_file, write_file, remember.
 // Two web tools, web_search and web_fetch, exist only when the operator turns
-// them on (see web.go). Everything else is the job of MCP servers (v0.5).
+// them on (see web.go). Everything else is the job of MCP servers, whose
+// tools are offered only when the operator turns that on and lists them
+// (see mcp.go).
 //
 // Two boundaries matter here and both are enforced structurally, not by
 // convention:
@@ -31,6 +33,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gcrab/gcrab/internal/config"
+	"github.com/gcrab/gcrab/internal/mcp"
 	"github.com/gcrab/gcrab/internal/memory"
 	"github.com/gcrab/gcrab/internal/policy"
 	"github.com/gcrab/gcrab/internal/provider"
@@ -58,6 +61,13 @@ type Registry struct {
 	// web is nil unless EnableWeb was called; searchMeter is its spend brake.
 	web         WebBackend
 	searchMeter SearchMeter
+
+	// mcp is nil unless EnableMCP was called. mcpTools is the offered set,
+	// fixed at that point; more keeps long results for mcp_read_more.
+	mcp      MCPBackend
+	mcpTools map[string]mcp.Tool
+	mcpOrder []string
+	more     *moreCache
 
 	// ws is the absolute workspace root. It is symlink-resolved once
 	// wsResolved is true; until then it is absolute but not canonical,
@@ -150,7 +160,8 @@ func (r *Registry) Defs() []provider.ToolDef {
 			InputSchema: obj(map[string]any{"note": str("The note to remember (one or two sentences)")}, "note"),
 		},
 	}...)
-	return append(defs, r.webDefs()...)
+	defs = append(defs, r.webDefs()...)
+	return append(defs, r.mcpDefs()...)
 }
 
 // Run executes a tool call.
@@ -243,7 +254,20 @@ func (r *Registry) dispatch(ctx context.Context, name string, input map[string]a
 			return argErr(err)
 		}
 		return r.webSearch(ctx, q, count, ap)
+	case moreTool:
+		id, err := strArg(input, "id")
+		if err != nil {
+			return argErr(err)
+		}
+		offset, err := intArg(input, "offset", 0)
+		if err != nil {
+			return argErr(err)
+		}
+		return r.mcpReadMore(id, offset)
 	default:
+		if strings.HasPrefix(name, "mcp__") {
+			return r.mcpCall(ctx, name, input, ap)
+		}
 		return Result{Content: "unknown tool: " + name, IsError: true}
 	}
 }
@@ -403,7 +427,7 @@ func (r *Registry) remember(ctx context.Context, ns, note string, ap policy.Appr
 	// needs a person. A note outlives the page that asked for it.
 	if decision == policy.Allow && Tainted(ctx) {
 		decision = policy.Ask
-		reason += "; escalated to ask: untrusted web content entered this turn"
+		reason += "; escalated to ask: untrusted content entered this turn"
 		action = taintedAction("remember")
 	}
 	meta := map[string]any{"decision": string(decision), "reason": reason}

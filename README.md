@@ -121,6 +121,7 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
 | `gcrab sessions` | List sessions |
 | `gcrab budget` | Show today's spend and the configured caps |
 | `gcrab verify [session]` | Re-hash the event log and report any tampering (exit 1 if broken) |
+| `gcrab mcp list` | Start each configured MCP server and list its tools: which are offered, which are not and why, the fingerprint to pin, and what the offered tools cost in tokens. `gcrab mcp show <server>` also prints what the model is told about each offered tool |
 | `gcrab migrate <dir>` | Import an OpenClaw or Hermes install (provider, model, system prompt, allowlists, memory) and report what did and didn't map. Secrets are never copied into `config.json`, and credential-shaped strings are redacted from imported memory, persona and history. `--history` also imports chat history and is safe to re-run (sessions already imported are skipped); `--force` backs up the config it replaces. Imported memory is written as searchable note files with nothing cut. Importing again replaces the earlier import: notes from a source file that is no longer there, and a single memory file written by an older `gcrab migrate`, are moved aside (kept on disk, no longer recalled) and reported; notes the agent wrote itself are kept. Symlinks in the source are not followed. `--dry-run`, `--from auto\|openclaw\|hermes` |
 | `gcrab version` | Print the version |
 
@@ -144,6 +145,7 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
     "exec_mode": "ask",                 // deny | ask | allow
     "memory_mode": "allow",             // allow | ask | deny, for the remember tool
     "web_mode": "deny",                 // deny | ask | allow, for web_search and web_fetch
+    "mcp_mode": "deny",                 // deny | ask | allow, for tools from MCP servers
     "exec_timeout_seconds": 60,
     "deny_substrings": ["my-custom-rule"]   // ADDED to the built-ins, never replaces them
   },
@@ -158,6 +160,20 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
     "allow_hosts": [],                  // non-empty = the ONLY hosts web_fetch may read
     "deny_hosts": [],                   // never fetched; wins over allow_hosts
     "timeout_seconds": 20
+  },
+  "mcp": {                              // used only when policy.mcp_mode is ask or allow
+    "servers": {
+      "browser": {                      // name: lowercase letters, digits, hyphens
+        "command": "npx",               // a name on PATH or an absolute path; run directly, never through a shell
+        "args": ["@playwright/mcp@0.0.88", "--headless", "--isolated"],
+        "env": {},                      // added to a minimal environment; gcrab's own is not passed on
+        "tools": [],                    // ALLOWLIST: only these tools exist for the model. Empty = none
+        "pin": "",                      // fingerprint from `gcrab mcp list`; a mismatch offers nothing
+        "allow_after_untrusted": false, // true = in allow mode, keep running unasked after third-party content
+        "timeout_seconds": 60,          // per call; a server that misses it is stopped and restarted
+        "start_timeout_seconds": 30
+      }
+    }
   },
   "limits": {
     "daily_usd": 5.00,                  // HALT before crossing $5/day (0 = off)
@@ -177,7 +193,7 @@ Environment overrides: `GCRAB_CONFIG`, `GCRAB_ANTHROPIC_API_KEY` (or `ANTHROPIC_
 
 ## Tools
 
-Four core tools, always present, plus two web tools that are **off until you turn them on**. Everything else belongs to MCP (arriving in v0.5).
+Four core tools, always present, plus two web tools and tools from MCP servers, which are **off until you turn them on**.
 
 | Tool | Behavior |
 |---|---|
@@ -187,6 +203,8 @@ Four core tools, always present, plus two web tools that are **off until you tur
 | `remember` | Append a dated note as its own file under `memory/<namespace>/` |
 | `web_search` | Search the web through Brave Search or your own SearXNG. Off by default (`policy.web_mode`); daily cap |
 | `web_fetch` | Read a public web page as text. Off by default; public internet only; about 7KB per call, with an offset to read on |
+| `mcp__<server>__<tool>` | A tool from an MCP server you configured and allowlisted, such as a real browser. Off by default (`policy.mcp_mode`) |
+| `mcp_read_more` | Read further into an MCP tool result that was too long to show at once. Offered with the MCP tools |
 
 ### Web tools
 
@@ -217,6 +235,45 @@ What turning them on does and does not change:
 - **A fetch can also send.** The URL is whatever the model writes, so in `web_mode: "allow"` with no `allow_hosts`, a model that has been talked round by a page can put text from the conversation, memory or workspace into a URL. gcrab's own API keys are never in the model's context. If that trade is not acceptable, use `ask` or list the hosts.
 - **In `ask`, you approve the URL the model wrote.** If that URL redirects, the redirect is followed (up to 5 hops) under the same address and host rules without asking again. The page comes back labelled with the final URL.
 - **Search has a brake.** `web.search.daily_searches` (default 30, counted per gcrab instance) halts before the search that would exceed it, and each search's price (`web.search.usd_per_1k`; Brave's list price of $5 per 1,000 is built in) counts toward `limits.daily_usd`. `gcrab budget` shows today's count. The counter lives in each instance's data directory, so instances that share one API key each count separately: divide the quota between them. A self-hosted SearXNG (`"provider": "searxng", "base_url": "http://127.0.0.1:8888"`, with JSON output enabled in its settings) costs nothing per search and needs no key.
+
+### Tools from MCP servers (a real browser, and others)
+
+`web_fetch` reads a page; it does not click, type, log in or run JavaScript. For that, and for anything else gcrab does not do itself, gcrab can start an [MCP](https://modelcontextprotocol.io) server (a separate program that offers tools over its stdin and stdout) and let the agent call the tools you pick. A browser is the first use: [Playwright MCP](https://github.com/microsoft/playwright-mcp) drives a real Chromium.
+
+gcrab does not install anything. Install the server yourself, as the user gcrab runs as, then:
+
+```jsonc
+{
+  "policy": { "mcp_mode": "ask", "memory_mode": "ask" },
+  "mcp": {
+    "servers": {
+      "browser": {
+        "command": "npx",
+        "args": ["@playwright/mcp@0.0.88", "--headless", "--isolated"],
+        "tools": ["browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_press_key", "browser_wait_for"]
+      }
+    }
+  }
+}
+```
+
+```sh
+gcrab mcp list            # starts the server and shows every tool it has, offered or not
+gcrab mcp show browser    # what the model will be told about each offered tool
+gcrab doctor              # warns about risky combinations
+```
+
+What turning this on does and does not change:
+
+- **Nothing runs until two things are true.** A server is started only when `policy.mcp_mode` is `ask` or `allow`, and a tool exists for the model only if it is in that server's `tools` list. Playwright MCP also has `browser_evaluate`, `browser_run_code_unsafe` and `browser_file_upload`; unless you list them they are not offered, and a call that guesses their names is refused by gcrab without reaching the server. An empty list offers nothing.
+- **The gate is the one exec uses.** In `ask` you approve each call and are shown the server, the tool and the arguments in full. The values you are shown are the values sent: invisible characters are removed from the arguments first, and a call too long to show in full is refused, not asked about. Every call is logged with its server, tool and arguments.
+- **Tool descriptions are third-party text, so they are pinned.** A tool's name, description and schema are sent to the model with every request, outside any frame, which makes them the place a compromised or updated server could leave instructions. gcrab removes invisible characters, leaves out any tool whose description or schema is over its size limits or is not a shape model providers accept, and fingerprints what remains. Put the fingerprint from `gcrab mcp list` in `pin` and a server whose definitions change is not offered at all until you have looked. Pinned or not, a server restarted mid-run must come back with the definitions it started with, or it stays down until gcrab is restarted. A server's free-text "instructions" are never passed to the model. Name a version in `args`; `@latest` runs whatever was published this morning.
+- **Results are untrusted, like web pages.** Everything a server returns, errors included, is wrapped in the same random-boundary frame and taints the turn: `exec` and `remember` then need your approval for the rest of that turn whatever their mode. gcrab passes on text only; images and other content are counted and left out.
+- **In `allow`, third-party content still puts a person back in the loop.** With `mcp_mode: "allow"`, calls run unasked until third-party content (a web page, a search result, an MCP result) enters the turn. After that they are held to `ask`, and refused if nobody can be asked. A browser cannot work that way, since every page it reads is third-party content, so a server can be marked `"allow_after_untrusted": true`. Understand what that buys: a page can then steer that server's tools with nobody asked. Do it only for a server you have boxed in (for the browser: `--isolated` so there are no logged-in profiles, and `--allowed-origins` if it only needs a few sites), and keep other servers unmarked.
+- **A server is a program you chose to trust.** It runs as the gcrab user with a minimal environment (gcrab's API keys and bot token are not passed on; add what it needs under `env`), in its own process group, and is killed when gcrab stops or when a call times out. Its working directory is its own, `<data_dir>/mcp/<name>`, and never the agent workspace: the agent can write anything into the workspace without asking, and a launcher such as `npx` runs what it finds in its working directory. A tool that saves a file by relative path (Playwright's snapshot tool takes a filename) writes there too, out of `read_file`'s reach. It is not sandboxed by gcrab: it can read what the gcrab user can read and reach whatever network that user can. gcrab's address guard for `web_fetch` does not apply to a browser. The gate decides whether a call is made, not what the server does with it.
+- **It costs context.** Tool definitions ride along on every request. Six browser tools are roughly 950 tokens; all 25 of Playwright MCP 0.0.88's are about 4,700, more than half of the default 8,000-token budget. `gcrab mcp list` prints the cost; allowlist what the agent needs, or raise `agent.context_budget_tokens`.
+- **Long results are paged.** A page snapshot is often tens of kilobytes. gcrab shows about 7KB and keeps the rest (the last 8 long results, up to 256KB each, in memory) for `mcp_read_more`, which re-reads the kept text and does not call the tool again.
+- A build made with `-tags=noexec` cannot start a process, so it cannot run MCP servers. `gcrab doctor` says so.
 
 ## Embedding gcrab in your own program (v0, experimental)
 
@@ -249,19 +306,21 @@ Names may change before v1.
 ## Roadmap
 
 - **Shipped (v0.1 to v0.2.0)** — kernel, event log with `gcrab verify` hash chain, context budget compiler, fail-closed spend cap ($5/day default), policy engine, CLI + Telegram, crash-safe Telegram inbound spool, per-conversation memory, local-model tool-call shim, `gcrab migrate` (OpenClaw and Hermes), versioned config schema with a downgrade path, doctor, replay.
-- **On main, not yet in a release** — `web_search` and `web_fetch`, off by default, with untrusted-content framing and the taint rule.
-- **v0.5 (planned)** — MCP client (the route to a real browser and other outside tools), WhatsApp + Discord (hardened reconnect), cron with token-frugal heartbeats, injection-aware provenance tags on tool output, deterministic session-isolated compaction.
+- **On main, not yet in a release** — `web_search` and `web_fetch`, off by default, with untrusted-content framing and the taint rule. An MCP client (stdio servers, tools only), off by default, with a per-server tool allowlist and pinned tool definitions: the route to a real browser.
+- **v0.5 (planned)** — MCP over HTTP, WhatsApp + Discord (hardened reconnect), cron with token-frugal heartbeats, injection-aware provenance tags on tool output, deterministic session-isolated compaction.
 - **v1.0 (planned)** — LTS branch, upgrade tests, reproducible builds, published threat model, prompt-injection robustness benchmark.
 
 ## What gcrab deliberately does not do
 
-No plugin marketplace. No 20-channel matrix. No browser automation in core (`web_fetch` reads a page as text; it is not a browser). No self-modifying "skills." No hidden background summarization. Boring is the feature.
+No plugin marketplace. No 20-channel matrix. No browser automation in core (`web_fetch` reads a page as text; a real browser is an MCP server you install and allowlist yourself). No self-modifying "skills." No hidden background summarization. Boring is the feature.
 
 ## FAQ
 
-**What is gcrab?** A small self-hosted AI agent: one Go binary that gives a language model four tools (`exec`, `read_file`, `write_file`, `remember`), plus web search and page reading if you turn them on, behind a policy engine, a hard context budget, a spend cap, and an append-only event log.
+**What is gcrab?** A small self-hosted AI agent: one Go binary that gives a language model four tools (`exec`, `read_file`, `write_file`, `remember`), plus web search, page reading and tools from MCP servers if you turn them on, behind a policy engine, a hard context budget, a spend cap, and an append-only event log.
 
 **Can it search the web or read a page?** Yes, if you turn it on: `policy.web_mode` is `deny` by default. `web_search` uses Brave Search (API key) or your own SearXNG; `web_fetch` reads a public page as text. Neither runs JavaScript or drives a browser. See [Web tools](#web-tools) for what is and is not contained.
+
+**Can it use a real browser (click, type, log in)?** Through an MCP server such as Playwright MCP, which you install and gcrab starts. It is off by default, only the tools you list are offered, and in `ask` mode you approve every click. See [Tools from MCP servers](#tools-from-mcp-servers-a-real-browser-and-others).
 
 **Which models does it work with?** Anthropic's API (`provider: "anthropic"`) or any OpenAI-compatible endpoint (`provider: "openai-compat"`), which covers Ollama, llama.cpp, vLLM and LM Studio. The 8K default context budget is sized for an 8B local model on CPU.
 
@@ -269,7 +328,7 @@ No plugin marketplace. No 20-channel matrix. No browser automation in core (`web
 
 **Can I move from OpenClaw or Hermes?** `gcrab migrate <dir> --dry-run` shows what would be imported (provider, model, system prompt, allowlists, memory) and what wouldn't; drop `--dry-run` to write it. API keys are reported as environment-variable steps, never copied.
 
-**Does it support MCP or plugins?** Not yet. An MCP client is planned for v0.5. There is no plugin marketplace, by design.
+**Does it support MCP or plugins?** MCP, yes: local (stdio) servers and their tools, off by default and allowlisted per tool. Not MCP prompts, resources, sampling or remote (HTTP) servers. There is no plugin marketplace, by design.
 
 **What does it cost?** gcrab is free (MIT). You pay your model provider, and the spend cap (`limits.daily_usd`, $5 by default) stops gcrab before the call that would cross it.
 

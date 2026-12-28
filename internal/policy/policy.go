@@ -201,6 +201,30 @@ func (e *Engine) WebMode() string {
 	return string(d)
 }
 
+// CheckMCP decides whether a tool from an MCP server may run.
+//
+// The default is Deny, as for the web tools and for the same reason: a config
+// that never mentions mcp_mode must not find its agent driving a browser
+// after an upgrade. Which tools exist at all is a separate, per-server
+// allowlist (mcp.servers.<name>.tools); this is only the mode.
+func (e *Engine) CheckMCP() (Decision, string) {
+	switch strings.ToLower(strings.TrimSpace(e.cfg.MCPMode)) {
+	case "allow":
+		return Allow, "policy.mcp_mode=allow"
+	case "ask":
+		return Ask, "policy.mcp_mode=ask"
+	default:
+		return Deny, "policy.mcp_mode=deny"
+	}
+}
+
+// MCPMode reports the effective MCP policy, resolving the empty value to its
+// default (deny).
+func (e *Engine) MCPMode() string {
+	d, _ := e.CheckMCP()
+	return string(d)
+}
+
 // CheckExec decides whether a shell command may run.
 //
 // The deny backstop applies in EVERY mode including "allow"; there is no

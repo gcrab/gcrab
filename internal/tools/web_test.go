@@ -500,7 +500,7 @@ func TestTaintHoldsRememberToAsk(t *testing.T) {
 	if !res.IsError || res.Meta["decision"] != "denied_by_operator" {
 		t.Errorf("tainted remember, operator said no: %+v", res)
 	}
-	if len(ap.actions) != 1 || !strings.Contains(ap.actions[0], "web content") || ap.details[0] != in["note"] {
+	if len(ap.actions) != 1 || !strings.Contains(ap.actions[0], "untrusted content") || ap.details[0] != in["note"] {
 		t.Errorf("the operator should be told why they are asked and shown the note: %q %q", ap.actions, ap.details)
 	}
 	if reason, _ := res.Meta["reason"].(string); !strings.Contains(reason, "escalated") {
@@ -554,7 +554,7 @@ func TestTaintHoldsExecToAsk(t *testing.T) {
 	if !res.IsError || res.Meta["decision"] != "denied_by_operator" || ran("refused") {
 		t.Errorf("tainted exec, operator said no: %+v, ran=%v", res, ran("refused"))
 	}
-	if len(ap.actions) != 1 || !strings.Contains(ap.actions[0], "web content") || ap.details[0] != "touch refused" {
+	if len(ap.actions) != 1 || !strings.Contains(ap.actions[0], "untrusted content") || ap.details[0] != "touch refused" {
 		t.Errorf("approval prompt: %q %q", ap.actions, ap.details)
 	}
 	if reason, _ := res.Meta["reason"].(string); !strings.Contains(reason, "escalated to ask") {
