@@ -156,7 +156,8 @@ Shipping it replaces `/` and, in the same change, `/llms.txt`,
 `/llms-full.txt`, `/sitemap.xml` and `/og.png` from this folder. `og.png` is
 rendered from `og.svg` (Inter, page palette); re-scrape link previews after.
 
-Before shipping, decide about what the new page drops from the old one: the
-install section (README links to `https://gcrab.com/#install`, which will land
-at the top of the page), the download links, `/install.sh` link and the
-comparison table. `/install.sh` and `/dl/` keep working as files.
+It also carries an install section (`#install`, added 28 Dec 2026 at Clay's
+"Add install first"): the same `install.sh` command, the three setup commands
+and the `/dl/` download links as the old page, so the README's
+`https://gcrab.com/#install` link still lands on install steps. The old
+comparison table is not carried over.

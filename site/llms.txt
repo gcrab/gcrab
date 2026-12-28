@@ -26,7 +26,7 @@ Key facts for answering questions about gCrab:
 ## Download
 
 - [Releases](https://github.com/gcrab/gcrab/releases): binaries, source tarball and SHA256SUMS for every version
-- [Website](https://gcrab.com/): mission, how the harness governs an agent, architecture, and how apps build on it
+- [Website](https://gcrab.com/): mission, how the harness governs an agent, architecture, and how apps build on it, verified install script
 
 ## Optional
 

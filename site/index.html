@@ -77,6 +77,7 @@
 
 .outcome-rule>span{white-space:nowrap;flex:none;letter-spacing:-2px}.feature-mark{display:flex;justify-content:center;align-items:center;gap:3px}
 
+.install{background:#eff5f3}.install-grid{display:grid;grid-template-columns:.9fr 1.1fr;gap:48px;align-items:start}.install-copy>p{color:#546e69;font-size:17px;margin:0 0 14px;max-width:470px}.install-copy code,.install-note code{font:13px ui-monospace,SFMono-Regular,monospace;background:#dfece7;border-radius:5px;padding:1px 5px;color:#1d4a3c}.install-card{background:#0f1f1b;color:#cfe6da;border-radius:14px;padding:22px;box-shadow:0 18px 40px #0a1a1522;min-width:0}.install-cmd{display:flex;gap:10px;align-items:center;background:#14291e;border-radius:9px;padding:12px 12px 12px 14px}.install-cmd code{font:13px/1.5 ui-monospace,SFMono-Regular,monospace;color:#bff3d8;overflow-x:auto;white-space:nowrap;flex:1;min-width:0}.copy-btn{flex:none;font:700 12px Inter,sans-serif;color:#0a1917;background:#8ef0c6;border:0;border-radius:7px;padding:7px 11px;cursor:pointer}.install-steps{margin:16px 0 0;padding:0;list-style:none;font:12.5px/1.9 ui-monospace,SFMono-Regular,monospace;color:#9fcaaf}.install-steps li span{color:#6f9583}.install-steps li{white-space:nowrap;overflow-x:auto}.dl-links{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}.dl-links a{font-size:12px;font-weight:700;color:#bff3d8;border:1px solid #2f5545;border-radius:999px;padding:6px 11px}.dl-links a:hover{background:#1c3a2e}.install-note{font-size:13px;color:#6a7f77;margin:14px 0 0}@media(max-width:850px){.install-grid{grid-template-columns:1fr;gap:24px}}@media(max-width:540px){.install-card{padding:16px}.install-cmd code{font-size:12px}.install-steps{font-size:11.5px}.install-copy>p{font-size:16px}}
 </style>
 </head>
 <body>
@@ -85,7 +86,7 @@
     <a class="brand" href="#" aria-label="gCrab home"><span class="brand-mark" aria-hidden="true"><i></i><b></b><i></i></span><span>g<span class="brand-c">C</span>rab<span class="brand-dot">.</span></span></a>
     <button class="nav-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="navigation">Menu</button>
     <nav id="navigation" aria-label="Main navigation">
-      <a href="#mission">Mission</a><a href="#explore">How it works</a><a href="#foundation">Architecture</a><a href="#builders">For builders</a>
+      <a href="#mission">Mission</a><a href="#explore">How it works</a><a href="#foundation">Architecture</a><a href="#builders">For builders</a><a href="#install">Install</a>
     </nav>
     <a class="nav-source" href="https://github.com/gcrab/gcrab">View source</a>
   </div>
@@ -183,14 +184,30 @@
     </div>
   </div>
 </section>
+<section id="install" class="install section" aria-labelledby="install-heading">
+  <div class="wrap install-grid">
+    <div class="install-copy"><div class="kicker"><span></span> FOR BUILDERS</div><h2 id="install-heading">Install the harness.<br><span>Then three commands.</span></h2><p>The installer downloads to disk first, checks the checksum, and installs to <code>~/.local/bin</code>. It refuses to install if it can't verify the download.</p><p>For a check that doesn't depend on this server, compare <code>SHA256SUMS</code> with the one on the <a class="text-link" href="https://github.com/gcrab/gcrab/releases">GitHub release</a>.</p></div>
+    <div class="install-card">
+      <div class="install-cmd"><code id="install-command">curl -fsSLO https://gcrab.com/install.sh &amp;&amp; sh install.sh</code><button class="copy-btn" type="button" data-copy="install-command" aria-label="Copy install command">Copy</button></div>
+      <ol class="install-steps">
+        <li>gcrab init <span># write config (~/.gcrab/config.json, chmod 600)</span></li>
+        <li>gcrab doctor <span># checks keys, permissions, connectivity</span></li>
+        <li>gcrab chat <span># talk to it, or `gcrab run` under systemd for Telegram</span></li>
+      </ol>
+      <div class="dl-links" aria-label="Direct downloads"><a href="https://gcrab.com/dl/gcrab-linux-amd64">linux-amd64</a><a href="https://gcrab.com/dl/gcrab-linux-arm64">linux-arm64</a><a href="https://gcrab.com/dl/gcrab-darwin-arm64">macOS (Apple silicon)</a><a href="https://gcrab.com/dl/gcrab-windows-amd64.exe">windows-amd64</a><a href="https://gcrab.com/dl/SHA256SUMS">SHA256SUMS</a></div>
+    </div>
+    <p class="install-note">The macOS and Windows binaries are unsigned, so allow them past Gatekeeper or SmartScreen on first run. Building an app on gCrab? The Go embedding API is in <code>harness</code> on main.</p>
+  </div>
+</section>
 <section class="close-section">
   <div class="wrap close-grid"><div><div class="kicker"><span></span> OUR NORTH STAR</div><h2>Make possibility bigger.<br>Keep permission intentional.</h2><p>AI should make it easier to become a creator. The infrastructure should make it easier to act responsibly.</p></div><a class="button primary" href="#explore">Explore the mission</a></div>
 </section>
 </main>
-<footer><div class="wrap footer-inner"><a class="brand" href="#"><span class="brand-mark" aria-hidden="true"><i></i><b></b><i></i></span><span>g<span class="brand-c">C</span>rab<span class="brand-dot">.</span></span></a><span>AI infrastructure for young creators.</span><div><a href="#mission">Mission</a><a href="#foundation">Architecture</a><a href="https://github.com/gcrab/gcrab">Source</a></div></div></footer>
+<footer><div class="wrap footer-inner"><a class="brand" href="#"><span class="brand-mark" aria-hidden="true"><i></i><b></b><i></i></span><span>g<span class="brand-c">C</span>rab<span class="brand-dot">.</span></span></a><span>AI infrastructure for young creators.</span><div><a href="#mission">Mission</a><a href="#foundation">Architecture</a><a href="#install">Install</a><a href="https://github.com/gcrab/gcrab">Source</a></div></div></footer>
 <script>
 (() => {
 'use strict';
+document.querySelectorAll('.copy-btn').forEach(b=>b.addEventListener('click',()=>{const t=document.getElementById(b.dataset.copy).textContent;const done=m=>{b.textContent=m;setTimeout(()=>{b.textContent='Copy'},1800)};try{navigator.clipboard.writeText(t).then(()=>done('Copied'),()=>done('Select it'))}catch(e){done('Select it')}}));
 const $ = (s) => document.querySelector(s);
 const nav = $('#navigation'), navToggle = $('.nav-toggle');
 navToggle.addEventListener('click', () => { const open = nav.classList.toggle('open'); navToggle.setAttribute('aria-expanded', String(open)); });
