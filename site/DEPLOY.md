@@ -14,17 +14,16 @@ note on the host that serves the site.
 |---|---|---|
 | `robots.txt` | `/robots.txt` | yes |
 | `sitemap.xml` | `/sitemap.xml` | yes |
-| `llms.txt` | `/llms.txt` | **ahead of live** — see Pending |
+| `llms.txt` | `/llms.txt` | yes |
 | `llms-full.txt` | `/llms-full.txt` | yes |
 | `favicon.svg` | `/favicon.svg` | yes |
 | `og.png` | `/og.png` | yes |
 | `og.svg` | not served — the source `og.png` is rendered from | — |
-| `head-snippet.html` | pasted into the home page `<head>` | **ahead of live** — see Pending |
+| `head-snippet.html` | replaces the home page `<head>` block | yes |
 | `security.html` | `/security.html` | **no — draft** |
 
-Two rows say "ahead of live": those files carry the prepared discovery fixes
-and differ on purpose from what the site serves today. Everything else in this
-folder is byte-identical to the deployed copy.
+Every file in this folder except `security.html` is byte-identical to the
+deployed copy.
 
 Requirements the web server has to meet, however it is configured: the `.txt`
 files answer as `text/plain; charset=utf-8`, `sitemap.xml` as
@@ -115,10 +114,11 @@ plus the `SECURITY.md` hash-chain correction in PR #32. It has **not** been
 opened in a browser, so it has been checked for well-formedness and content,
 not for how it looks.
 
-## Pending: discovery fixes, prepared but NOT deployed
+## The discovery fixes — live since 28 Dec 2026
 
-Three changes are staged in this folder and are **not** live. The site is
-unchanged until someone applies them deliberately.
+Three changes went live at 10:43 UTC on 28 Dec 2026: shorter descriptions, a
+robots directive, and `llms.txt` brought level with `main`. Two files were
+copied and nothing else was touched.
 
 ### 1. Shorter descriptions
 
@@ -156,27 +156,29 @@ has no MCP support and no browser automation. The new text describes all three
 as on `main` but not yet in a release, which is accurate, and it links only
 `https://gcrab.com/`, which answers 200.
 
-### Exactly what a deploy would copy
+### Exactly what was copied
 
 Two files, both from this folder, into the place the site is served from:
 
 1. `llms.txt` -> `/llms.txt` — a straight file replacement, nothing else
-   changes. The repo's root `llms.txt` and this copy are byte-identical, so
+   changed. The repo's root `llms.txt` and this copy are byte-identical, so
    either can be the source.
 2. `head-snippet.html` -> the home page `<head>` — **replacing** the existing
-   block, not appended alongside it.
+   block, not appended alongside it. The home page went from 31,057 to 31,018
+   bytes.
 
-**The one trap.** The home page already has a `<meta name="description">` of
-its own, from before this snippet existed. `head-snippet.html` now carries the
-description too, so applying it by pasting would leave the page with **two**
-description tags, and search engines pick one unpredictably. The existing tag
-has to be removed in the same edit. The same applies to the robots tag if one
-is ever added to the page by hand.
+**The one trap, for next time.** The home page carried a
+`<meta name="description">` of its own, from before this snippet existed, and
+`head-snippet.html` now carries the description too. Pasting the snippet would
+have left the page with **two** description tags, and search engines pick one
+unpredictably, so the old tag came out in the same edit. Anyone re-applying the
+snippet has to do the same, and the same goes for the robots tag if one is ever
+added to the page by hand.
 
-Nothing else changes: no file is deleted, `og.png` and `sitemap.xml` are
-untouched, and no web server configuration is involved.
+Nothing else changed: no file was deleted, `og.png` and `sitemap.xml` were
+untouched, and no web server configuration was involved.
 
-### Checks after any such deploy
+### Checks, and what they returned
 
 ```sh
 curl -s https://gcrab.com/ | grep -oE '<meta name="(description|robots)"[^>]*>'
@@ -186,6 +188,14 @@ curl -s -o /dev/null -w "%{http_code} %{content_type}\n" https://gcrab.com/llms.
 One description tag, not two; the robots tag present; `llms.txt` 200 and
 `text/plain; charset=utf-8`. Then confirm the description is 160 characters or
 fewer and that `llms.txt` mentions the MCP client.
+
+On 28 Dec all of that held: one description tag at 158 characters, one robots
+tag, `og:description` 152 and `twitter:description` 147, the JSON-LD still
+parsing to `SoftwareApplication` and `SoftwareSourceCode`, `og.png` serving at
+1200x630 with its hash unchanged, `llms.txt` 200 as `text/plain; charset=utf-8`
+and byte-identical to the repo's root copy, `sitemap.xml` parsing with its one
+URL at 200, `robots.txt` byte-identical to before, and made-up paths still
+404.
 
 ## Each release
 
