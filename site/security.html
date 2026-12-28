@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Security — gcrab</title>
+<meta name="description" content="What gcrab defends, how approvals stay outside the model, and plainly what it does not sandbox. Written for people deciding whether to run an agent on their own machine.">
+<link rel="canonical" href="https://gcrab.com/security.html">
+<link rel="icon" type="image/svg+xml" href="/gcrab-favicon.svg">
+<link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#3ddc84">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans+Condensed:wght@700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --paper:#0c100e;
+    --paper-deep:#101512;
+    --band:#17201a;
+    --ink:#e2ebe4;
+    --muted:#8a978d;
+    --stamp:#ff7d63;
+    --ok:#3ddc84;
+    --rule:#28322b;
+    --mono:'IBM Plex Mono',ui-monospace,monospace;
+    --sans:'IBM Plex Sans',system-ui,sans-serif;
+    --disp:'IBM Plex Sans Condensed',var(--sans);
+    --maxw:1060px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{
+    background:var(--paper);
+    color:var(--ink);
+    font-family:var(--sans);
+    font-size:17px;
+    line-height:1.6;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:inherit}
+  ::selection{background:#204d38;color:#eafff2}
+  .wrap{max-width:var(--maxw);margin:0 auto;padding:0 24px}
+
+  /* ---------- header ---------- */
+  header{
+    border-bottom:2px solid var(--rule);
+    background:var(--paper);
+    position:sticky;top:0;z-index:10;
+  }
+  .hd{display:flex;align-items:center;justify-content:space-between;height:58px}
+  .logo{font-family:var(--mono);font-weight:700;font-size:1.15rem;text-decoration:none;letter-spacing:-.02em}
+  .logo .dot{color:var(--stamp)}
+  .ver{font-family:var(--mono);font-size:.72rem;color:var(--muted);margin-left:.6em;font-weight:400}
+  nav{display:flex;gap:1.4rem;align-items:center}
+  nav a{font-family:var(--mono);font-size:.82rem;text-decoration:none;color:var(--muted)}
+  nav a:hover{color:var(--ink)}
+  nav a.gh{color:var(--ink);border:1.5px solid var(--rule);padding:.3rem .7rem;background:var(--paper)}
+  nav a.gh:hover{background:var(--ok);color:#06110b}
+
+  /* ---------- hero ---------- */
+  .hero{padding:64px 0 40px}
+  .eyebrow{
+    font-family:var(--mono);font-size:.78rem;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--muted);margin-bottom:1.1rem;
+  }
+  h1{
+    font-family:var(--disp);font-weight:700;
+    font-size:clamp(2.4rem,6vw,4.3rem);
+    line-height:1.02;letter-spacing:-.015em;
+    max-width:15ch;
+  }
+  h1 em{font-style:normal;color:var(--stamp)}
+  .lede{
+    margin-top:1.3rem;max-width:56ch;font-size:1.12rem;color:#b7c2b9;
+  }
+  .lede strong{font-weight:600;color:var(--ink)}
+  .hero-cta{margin-top:1.8rem;display:flex;flex-wrap:wrap;gap:.9rem;align-items:center}
+  .btn{
+    font-family:var(--mono);font-weight:600;font-size:.92rem;
+    text-decoration:none;display:inline-block;
+    padding:.78rem 1.35rem;border:2px solid var(--rule);
+    background:var(--ok);color:#06110b;border-color:var(--ok);
+    transition:transform .08s ease;
+  }
+  .btn:hover{transform:translate(-1px,-1px);box-shadow:3px 3px 0 var(--ok)}
+  .btn.ghost{background:transparent;color:var(--ink);border-color:var(--ink)}
+  .btn.ghost:hover{box-shadow:3px 3px 0 var(--rule)}
+  .hero-note{font-family:var(--mono);font-size:.78rem;color:var(--muted);margin-top:.9rem}
+
+  /* ---------- greenbar printout (signature) ---------- */
+  .printout{
+    margin:52px 0 0;
+    background:
+      repeating-linear-gradient(
+        to bottom,
+        var(--band) 0, var(--band) 42px,
+        #0f1512 42px, #0f1512 84px
+      );
+    border:1.5px solid var(--rule);
+    border-top:2px dashed var(--rule);
+    border-bottom:2px dashed var(--rule);
+    position:relative;
+    padding:30px 58px;
+    box-shadow:0 14px 34px -22px rgba(0,0,0,.55);
+  }
+  .printout::before,.printout::after{
+    content:"";position:absolute;top:0;bottom:0;width:34px;
+    background-image:radial-gradient(circle 5px, var(--paper) 4.4px, transparent 5px);
+    background-size:34px 42px;background-position:center 12px;
+    border-color:var(--rule);
+  }
+  .printout::before{left:0;border-right:1px dashed var(--rule)}
+  .printout::after{right:0;border-left:1px dashed var(--rule)}
+  .printout .cmd{font-family:var(--mono);font-weight:700;font-size:.95rem;margin-bottom:14px}
+  .plog{font-family:var(--mono);font-size:.88rem;line-height:21px;white-space:pre-wrap;word-break:break-word}
+  .plog .row{display:block;position:relative;opacity:0;animation:type .01s steps(1) forwards}
+  .plog .ts{color:var(--muted)}
+  .plog .u{font-weight:700}
+  .plog .a{font-weight:700;color:var(--ok)}
+  .plog .sys{color:var(--muted)}
+  .plog .tool{color:#7fb0d6}
+  .plog .okk{color:var(--ok)}
+  .plog .deny{color:var(--stamp);font-weight:700}
+  @keyframes type{to{opacity:1}}
+  .stamp{
+    display:inline-block;font-family:var(--mono);font-weight:700;font-size:.72rem;
+    letter-spacing:.16em;color:var(--stamp);border:2.5px solid var(--stamp);
+    padding:.1rem .5rem;transform:rotate(-4deg) translateY(-2px);
+    margin-left:.6rem;background:rgba(20,26,22,.55);
+  }
+  .print-caption{
+    font-family:var(--mono);font-size:.75rem;color:var(--muted);
+    margin-top:14px;text-align:right;
+  }
+
+  /* ---------- sections ---------- */
+  section{padding:76px 0}
+  .sec-label{
+    font-family:var(--mono);font-size:.78rem;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--stamp);margin-bottom:.8rem;
+  }
+  h2{
+    font-family:var(--disp);font-weight:700;
+    font-size:clamp(1.7rem,3.6vw,2.5rem);line-height:1.08;
+    letter-spacing:-.01em;max-width:24ch;
+  }
+  .sec-intro{margin-top:1rem;max-width:60ch;color:#b7c2b9}
+
+  /* ---------- pain grid ---------- */
+  #pain{background:var(--paper-deep);border-top:2px solid var(--rule);border-bottom:2px solid var(--rule)}
+  .pain-grid{
+    margin-top:2.4rem;display:grid;
+    grid-template-columns:repeat(auto-fit,minmax(300px,1fr));
+    gap:0;border:1.5px solid var(--rule);background:var(--rule);
+    grid-auto-rows:1fr;
+  }
+  .pain{background:var(--paper);padding:1.5rem;display:flex;flex-direction:column;gap:.9rem;margin:0 1px 1px 0}
+  .pain .quote{
+    font-family:var(--mono);font-size:.8rem;line-height:1.5;
+    color:#f0a58f;background:#1d1512;border-left:3px solid var(--stamp);
+    padding:.7rem .8rem;white-space:pre-wrap;word-break:break-word;
+  }
+  .pain h3{font-family:var(--sans);font-weight:600;font-size:1.02rem}
+  .pain p{font-size:.92rem;color:#b7c2b9}
+  .pain .fix{
+    font-family:var(--mono);font-size:.8rem;color:var(--ok);
+    margin-top:auto;padding-top:.4rem;font-weight:600;
+  }
+  .pain .fix::before{content:"✔ ";}
+
+  /* ---------- comparison table ---------- */
+  .cmp{margin-top:2.4rem;overflow-x:auto}
+  table{border-collapse:collapse;width:100%;font-size:.93rem;background:var(--paper)}
+  th,td{border:1.5px solid var(--rule);padding:.75rem .9rem;text-align:left;vertical-align:top}
+  thead th{
+    font-family:var(--mono);font-size:.78rem;letter-spacing:.08em;text-transform:uppercase;
+    background:var(--band);color:var(--ink);border-color:var(--rule);
+  }
+  tbody tr:nth-child(odd) td{background:#0f1512}
+  td.g{font-weight:600}
+  td .win{color:var(--ok);font-family:var(--mono);font-size:.82rem;font-weight:700}
+  td .lose{color:var(--stamp)}
+  .cmp-note{font-family:var(--mono);font-size:.74rem;color:var(--muted);margin-top:.8rem;max-width:72ch}
+
+  /* ---------- install ---------- */
+  #install{border-top:2px solid var(--rule)}
+  .install-box{
+    margin-top:2.2rem;border:2px solid var(--rule);background:var(--paper-deep);
+    box-shadow:6px 6px 0 #070a08;
+  }
+  .install-tabs{display:flex;border-bottom:2px solid var(--rule);flex-wrap:wrap}
+  .install-tabs button{
+    font-family:var(--mono);font-size:.85rem;font-weight:600;
+    background:var(--paper-deep);border:0;border-right:1.5px solid var(--rule);
+    padding:.7rem 1.2rem;cursor:pointer;color:var(--muted);
+  }
+  .install-tabs button[aria-selected="true"]{background:var(--paper-deep);color:var(--ok)}
+  .install-body{padding:1.4rem}
+  .cmdline{
+    display:flex;align-items:stretch;gap:0;border:1.5px solid var(--rule);
+  }
+  .cmdline code{
+    font-family:var(--mono);font-size:.9rem;padding:.85rem 1rem;flex:1;
+    overflow-x:auto;white-space:nowrap;background:var(--paper);
+  }
+  .cmdline .copy{
+    font-family:var(--mono);font-weight:600;font-size:.82rem;border:0;
+    border-left:1.5px solid var(--rule);background:var(--ok);color:#06110b;
+    padding:0 1.1rem;cursor:pointer;min-width:86px;
+  }
+  .cmdline .copy:hover{background:var(--stamp)}
+  .steps{margin-top:1.3rem;display:grid;gap:.5rem}
+  .steps code{
+    font-family:var(--mono);font-size:.88rem;display:block;
+    background:var(--paper);border:1px solid var(--rule);padding:.55rem .8rem;
+  }
+  .steps code span{color:var(--muted)}
+  .dl-row{display:flex;flex-wrap:wrap;gap:.7rem;margin-top:1.2rem}
+  .dl{
+    font-family:var(--mono);font-size:.8rem;text-decoration:none;
+    border:1.5px solid var(--rule);padding:.45rem .8rem;background:var(--paper);
+  }
+  .dl:hover{background:var(--ok);color:#06110b}
+  .no-pipe{
+    margin-top:1.4rem;border:1.5px dashed var(--stamp);padding:.9rem 1rem;
+    font-size:.9rem;background:#0f1512;
+  }
+  .no-pipe b{font-family:var(--mono);color:var(--stamp)}
+
+  /* ---------- principles ---------- */
+  .prin{margin-top:2.2rem;display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1.6rem 2.2rem}
+  .prin div{border-top:2px solid var(--rule);padding-top:.9rem}
+  .prin h3{font-family:var(--mono);font-size:.9rem;font-weight:700;margin-bottom:.4rem}
+  .prin p{font-size:.92rem;color:#b7c2b9}
+
+  /* ---------- footer ---------- */
+  footer{border-top:2px solid var(--rule);padding:2.2rem 0 3rem;background:var(--paper-deep)}
+  .ft{display:flex;flex-wrap:wrap;gap:1rem;justify-content:space-between;align-items:baseline}
+  .ft p{font-family:var(--mono);font-size:.78rem;color:var(--muted)}
+  .ft a{color:var(--muted)}
+  .ft a:hover{color:var(--ink)}
+
+  @media (max-width:640px){
+    .printout{padding:22px 40px}
+    .printout::before,.printout::after{width:26px;background-size:26px 42px}
+    .plog{font-size:.74rem;line-height:19px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    .plog .row{animation:none;opacity:1}
+    .btn:hover{transform:none}
+    html{scroll-behavior:auto}
+  }
+</style>
+<style>
+  /* security page only */
+  .q{background:var(--paper);border:1.5px solid var(--rule);padding:1.3rem 1.5rem;margin:0 0 1px 0}
+  .q h3{font-family:var(--sans);font-weight:600;font-size:1.02rem;margin-bottom:.5rem}
+  .q p{font-size:.94rem;color:#b7c2b9}
+  .q .verdict{font-family:var(--mono);font-size:.8rem;font-weight:700;color:var(--ok);display:block;margin-bottom:.45rem}
+  .q .verdict.no{color:var(--stamp)}
+  .block{margin-top:2.6rem}
+  .block h2{margin-bottom:.2rem}
+  .block p{margin-top:.9rem;max-width:68ch;color:#b7c2b9;font-size:.95rem}
+  .block ul{margin:.9rem 0 0 1.1rem;max-width:68ch}
+  .block li{font-size:.95rem;color:#b7c2b9;margin-bottom:.5rem}
+  .block code{font-family:var(--mono);font-size:.88em;color:var(--ink)}
+  .block strong{color:var(--ink);font-weight:600}
+  .notdef{border-left:3px solid var(--stamp);padding-left:1.1rem}
+  .notdef li::marker{color:var(--stamp)}
+  .tldr{font-family:var(--mono);font-size:.84rem;color:var(--muted);border:1.5px dashed var(--rule);padding:1rem 1.2rem;margin-top:1.6rem;max-width:72ch}
+  .asof{font-family:var(--mono);font-size:.74rem;color:var(--muted);margin-top:2.6rem}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap hd">
+    <a class="logo" href="/" style="display:inline-flex;align-items:center;gap:.5rem;text-decoration:none">
+      <svg width="26" height="26" viewBox="0 0 128 128" aria-hidden="true" style="color:var(--ok);flex:none">
+        <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M49 30 L36 30 L36 54 L53 67" stroke-width="12"/>
+          <path d="M79 30 L92 30 L92 54 L75 67" stroke-width="12"/>
+          <g stroke-width="11"><path d="M47 76 L29 80"/><path d="M49 85 L32 92"/><path d="M53 93 L42 104"/><path d="M81 76 L99 80"/><path d="M79 85 L96 92"/><path d="M75 93 L86 104"/></g>
+          <g stroke-width="8"><path d="M56 66 L56 52"/><path d="M72 66 L72 52"/></g>
+        </g>
+        <rect x="45" y="65" width="38" height="31" rx="14" fill="currentColor"/>
+        <circle cx="56" cy="47" r="5.5" fill="currentColor"/><circle cx="72" cy="47" r="5.5" fill="currentColor"/>
+      </svg><span>gcrab<span class="dot">.</span></span><span class="ver">v0.2.0</span></a>
+    <nav>
+      <a href="/#pain">why</a>
+      <a href="/#compare">compare</a>
+      <a href="/#install">install</a>
+      <a class="gh" href="https://github.com/gcrab/gcrab/security/advisories/new">Report a flaw &rarr;</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<section class="wrap hero">
+  <p class="eyebrow">Security</p>
+  <h1>gcrab assumes the model is <em>hostile</em>.</h1>
+  <p class="lede">It runs shell commands on your machine on behalf of a language model. Tool results &mdash; web pages, file contents, command output &mdash; go back into the prompt, so <strong>anything the model emits may be attacker-controlled</strong>. Every boundary below is built on that assumption, and the ones that do not exist are named too.</p>
+  <div class="tldr">If you only read one line: nothing the model outputs can satisfy an approval, and <code>exec</code> is not a sandbox. Both of those are deliberate, and the second is the one that should decide how you run it.</div>
+</section>
+
+<section class="wrap">
+  <p class="sec-label">The three questions people actually ask</p>
+  <div class="q">
+    <h3>Can the model approve its own command?</h3>
+    <span class="verdict">No.</span>
+    <p>Approval is asked out of band, of a human. A Telegram approval is bound to the chat that requested it and correlated by a per-request nonce; a terminal approval discards buffered input first, so a queued keystroke cannot answer a question that has not been asked yet. Model output never reaches the approval path.</p>
+  </div>
+  <div class="q">
+    <h3>Is it sandboxed?</h3>
+    <span class="verdict no">No.</span>
+    <p>A command you approve can read anything the gcrab user can read. The working directory is the workspace, but a working directory is not a jail. Run it as its own unprivileged user, or in a container, and keep <code>exec_mode</code> tight. A build with <code>-tags=noexec</code> has no <code>exec</code> at all.</p>
+  </div>
+  <div class="q">
+    <h3>Can it leak my API keys?</h3>
+    <span class="verdict">Not its own.</span>
+    <p>gcrab's own keys are never inherited by a child process, and config is refused unless it is mode 0600. But an approved command still runs as your user, so it can read any key file that user can read. That is the same boundary as the answer above, not a separate one.</p>
+  </div>
+</section>
+
+<section class="wrap block">
+  <p class="sec-label">01</p>
+  <h2>Approvals happen outside the model</h2>
+  <p>An approval prompt has to show what will actually run, or it is not a question anyone can answer. So:</p>
+  <ul>
+    <li>Arguments are <strong>normalised before</strong> the policy gate sees them, not after. An alias that rewrites <code>file</code> to <code>path</code> on dispatch cannot be used to show the gate one call and run another.</li>
+    <li>Argument names and values are quoted and length-bounded. A key like <code>path="/tmp/ok" content</code> reads as the one odd key it is instead of two approved-looking fields.</li>
+    <li>A call that <strong>cannot be shown in full is refused, not asked about</strong>. Its size and a SHA-256 prefix are given instead, so you can find it with <code>gcrab replay</code> and decide deliberately, outside a prompt you are clicking through.</li>
+  </ul>
+</section>
+
+<section class="wrap block">
+  <p class="sec-label">02</p>
+  <h2>exec: modes, a backstop that cannot shrink, and a build without it</h2>
+  <p>Commands are policy-checked in <strong>every</strong> mode, including the permissive one. The destructive-command and remote-code-execution backstop is the union of gcrab's built-in rules and yours: operator config is <strong>additive</strong> and cannot remove a built-in rule. A command runs in its own process group with a minimal environment, is SIGKILLed on timeout and after exit, and its output is bounded as it streams.</p>
+  <p>If you never want the capability in the first place, <code>-tags=noexec</code> leaves it out at link time: <code>os/exec</code> is not linked into the binary, the tool is not advertised to the model, and a call to it is refused before any policy check runs.</p>
+</section>
+
+<section class="wrap block">
+  <p class="sec-label">03</p>
+  <h2>Files and memory</h2>
+  <p>The file tools are jailed to the workspace by lexical containment, a refusal of any symlink component, and <code>O_NOFOLLOW</code>. The workspace must be disjoint from the data directory, so the agent cannot reach its own config, keys or event log through a file tool.</p>
+  <p>Memory is the model's only durable write: a note lands in the system prompt of every later turn in its namespace. So notes are interpolated with their <code>&lt;memory&gt;</code> delimiters escaped &mdash; a note cannot close the block and become prompt &mdash; and writes are governed by <code>policy.memory_mode</code>, which is <code>allow</code> by default and can be set to <code>ask</code> or <code>deny</code>.</p>
+</section>
+
+<section class="wrap block">
+  <p class="sec-label">04</p>
+  <h2>Secrets and the event log</h2>
+  <p>Config is enforced at mode 0600 when it loads. The Telegram bot token is redacted from every logged error. <code>gcrab migrate</code>, which imports an agent's memory from another harness, strips credential-shaped strings out of what it imports and reports counts rather than values &mdash; it will not make a second copy of your key while telling you it found one.</p>
+  <p>Every action is logged before or as it happens, and a failed log write aborts the turn rather than continuing unlogged. Records are append-only, sequence-numbered and hash-chained: each carries the SHA-256 of the line before it, and <code>gcrab verify</code> names the first record where the chain breaks.</p>
+</section>
+
+<section class="wrap block">
+  <p class="sec-label">05</p>
+  <h2>What gcrab does not defend</h2>
+  <p>Stated here rather than buried, because this is the part that should decide how you deploy it.</p>
+  <ul class="notdef">
+    <li><strong><code>exec</code> is not sandboxed.</strong> An approved command can read anything the gcrab user can. The boundary is <code>exec_mode</code> plus the backstop plus your approval. Container and SSH backends are planned.</li>
+    <li><strong>The event log is not tamper-evident against an attacker who already has filesystem access.</strong> The hash chain is unkeyed and lives in the file it protects, so whoever can rewrite the file can recompute it. It catches corruption, truncation, reordering and careless edits &mdash; not a motivated local attacker. Signing is future work.</li>
+    <li><strong>gcrab is single-operator.</strong> It is not a multi-tenant boundary. Run one instance per trust domain.</li>
+    <li><strong>Token counts are estimates</strong>, biased high on purpose. The spend cap is a safety ceiling, not billing-grade accounting.</li>
+    <li><strong>Prompt injection is not solved</strong>, by gcrab or by anyone. What gcrab does is refuse to let the model's output cross a boundary on its own: no self-approval, no policy change, no reach into the data directory.</li>
+  </ul>
+</section>
+
+<section class="wrap block">
+  <p class="sec-label">06</p>
+  <h2>How this is checked</h2>
+  <p>gcrab has <strong>no third-party dependencies</strong> &mdash; the standard library only &mdash; so its supply chain is the Go toolchain. Alongside the normal tests there is a regression suite under the <code>audit</code> build tag in which <strong>each test reproduces a past vulnerability</strong>; a security fix is not accepted without one that fails before it. CI runs both suites on two Go versions with the race detector, plus <code>staticcheck</code>, <code>gosec</code>, <code>govulncheck</code> and CodeQL, on every push.</p>
+  <p>The full policy, including the boundary table this page summarises, is in <a href="https://github.com/gcrab/gcrab/blob/main/SECURITY.md">SECURITY.md</a>. The 2026 audit, with its exploits and their fixes, is public in the repository.</p>
+</section>
+
+<section class="wrap block">
+  <p class="sec-label">07</p>
+  <h2>Reporting a vulnerability</h2>
+  <p>Use <a href="https://github.com/gcrab/gcrab/security/advisories/new">private vulnerability reporting</a> on the repository. Please do not open a public issue for an exploitable finding.</p>
+  <p>Include the version (<code>gcrab version</code>), your <code>exec_mode</code>, and ideally a failing test. Expect an initial response within 7 days.</p>
+  <p class="asof">This page describes gcrab v0.2.0. Where it and <a href="https://github.com/gcrab/gcrab/blob/main/SECURITY.md">SECURITY.md</a> disagree, SECURITY.md is the one kept in step with the code.</p>
+</section>
+</main>
+
+<footer>
+  <div class="wrap ft">
+    <p>gcrab &middot; MIT license &middot; built for people who read logs</p>
+    <p><a href="/">home</a> &middot; <a href="https://github.com/gcrab/gcrab/blob/main/SECURITY.md">SECURITY.md</a> &middot; <a href="https://github.com/gcrab/gcrab/security/advisories/new">report a flaw</a></p>
+  </div>
+</footer>
+
+</body>
+</html>
