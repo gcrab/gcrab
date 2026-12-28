@@ -14,13 +14,17 @@ note on the host that serves the site.
 |---|---|---|
 | `robots.txt` | `/robots.txt` | yes |
 | `sitemap.xml` | `/sitemap.xml` | yes |
-| `llms.txt` | `/llms.txt` | yes |
+| `llms.txt` | `/llms.txt` | **ahead of live** — see Pending |
 | `llms-full.txt` | `/llms-full.txt` | yes |
 | `favicon.svg` | `/favicon.svg` | yes |
 | `og.png` | `/og.png` | yes |
 | `og.svg` | not served — the source `og.png` is rendered from | — |
-| `head-snippet.html` | pasted into the home page `<head>` | yes |
+| `head-snippet.html` | pasted into the home page `<head>` | **ahead of live** — see Pending |
 | `security.html` | `/security.html` | **no — draft** |
+
+Two rows say "ahead of live": those files carry the prepared discovery fixes
+and differ on purpose from what the site serves today. Everything else in this
+folder is byte-identical to the deployed copy.
 
 Requirements the web server has to meet, however it is configured: the `.txt`
 files answer as `text/plain; charset=utf-8`, `sitemap.xml` as
@@ -111,18 +115,77 @@ plus the `SECURITY.md` hash-chain correction in PR #32. It has **not** been
 opened in a browser, so it has been checked for well-formedness and content,
 not for how it looks.
 
-## Known drift: `llms.txt`
+## Pending: discovery fixes, prepared but NOT deployed
 
-The files here mirror what gcrab.com serves today, not what `main` says. The
-repo's root `llms.txt` has moved ahead: it now describes `web_search`,
-`web_fetch` and the stdio MCP client as on main but unreleased, and it no
-longer lists MCP and browser automation as unsupported. The copy served at
-`/llms.txt` still carries the older text.
+Three changes are staged in this folder and are **not** live. The site is
+unchanged until someone applies them deliberately.
 
-That is deliberate — this folder records what is live — but it means AI
-assistants reading `https://gcrab.com/llms.txt` are told gcrab has no MCP
-support, which is no longer true of `main`. Worth closing at the next release,
-when `llms.txt` and `llms-full.txt` are regenerated and deployed together.
+### 1. Shorter descriptions
+
+Google truncates a result snippet near 160 characters; the deployed ones ran to
+215 and 207, so the tail was being cut mid-sentence. All three are now 160 or
+fewer, with the distinguishing words first:
+
+| tag | was | now |
+|---|---|---|
+| `description` | 215 | **158** |
+| `og:description` | 207 | **152** |
+| `twitter:description` | 158 | **147** |
+
+Each still leads with "Self-hosted AI agent" and the two things that actually
+set gcrab apart — an exec policy it can't disable, and approvals enforced
+outside the model. None of them claims the log is tamper-evident.
+
+### 2. A robots directive
+
+```html
+<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">
+```
+
+`max-snippet:-1` lets a search engine quote as much of the page as it wants
+instead of a clipped default, and `max-image-preview:large` lets the card image
+run full width. This matches what the other sites in the portfolio already
+send; the gcrab home page sent no robots tag at all.
+
+### 3. `llms.txt` brought up to date with `main`
+
+`site/llms.txt` is now a verbatim copy of the repo's root `llms.txt`. This
+closes the drift noted before: the deployed copy predated `web_search`,
+`web_fetch` and the stdio MCP client, so it still told AI assistants that gcrab
+has no MCP support and no browser automation. The new text describes all three
+as on `main` but not yet in a release, which is accurate, and it links only
+`https://gcrab.com/`, which answers 200.
+
+### Exactly what a deploy would copy
+
+Two files, both from this folder, into the place the site is served from:
+
+1. `llms.txt` -> `/llms.txt` — a straight file replacement, nothing else
+   changes. The repo's root `llms.txt` and this copy are byte-identical, so
+   either can be the source.
+2. `head-snippet.html` -> the home page `<head>` — **replacing** the existing
+   block, not appended alongside it.
+
+**The one trap.** The home page already has a `<meta name="description">` of
+its own, from before this snippet existed. `head-snippet.html` now carries the
+description too, so applying it by pasting would leave the page with **two**
+description tags, and search engines pick one unpredictably. The existing tag
+has to be removed in the same edit. The same applies to the robots tag if one
+is ever added to the page by hand.
+
+Nothing else changes: no file is deleted, `og.png` and `sitemap.xml` are
+untouched, and no web server configuration is involved.
+
+### Checks after any such deploy
+
+```sh
+curl -s https://gcrab.com/ | grep -oE '<meta name="(description|robots)"[^>]*>'
+curl -s -o /dev/null -w "%{http_code} %{content_type}\n" https://gcrab.com/llms.txt
+```
+
+One description tag, not two; the robots tag present; `llms.txt` 200 and
+`text/plain; charset=utf-8`. Then confirm the description is 160 characters or
+fewer and that `llms.txt` mentions the MCP client.
 
 ## Each release
 
