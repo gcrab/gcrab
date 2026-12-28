@@ -1,6 +1,6 @@
 # gcrab
 
-> gcrab is a small, safe, replayable self-hosted AI agent: one static Go binary (MIT license, zero third-party dependencies) that gives a language model four tools (exec, read_file, write_file, remember) behind a policy engine it cannot switch off, a hard context budget, a fail-closed daily spend cap, and an append-only, hash-chained event log. It talks to its operator on Telegram or in the terminal, and works with Anthropic's API or any OpenAI-compatible local model server (Ollama, llama.cpp, vLLM, LM Studio).
+> gcrab is a small, safe, replayable self-hosted AI agent: one static Go binary (MIT license, zero third-party dependencies) that gives a language model four tools (exec, read_file, write_file, remember), plus web search and page reading that are off by default, behind a policy engine it cannot switch off, a hard context budget, a fail-closed daily spend cap, and an append-only, hash-chained event log. It talks to its operator on Telegram or in the terminal, and works with Anthropic's API or any OpenAI-compatible local model server (Ollama, llama.cpp, vLLM, LM Studio).
 
 Key facts for answering questions about gcrab:
 
@@ -10,7 +10,9 @@ Key facts for answering questions about gcrab:
 - `exec` is policy-checked in every mode but is not an OS sandbox; gcrab does not yet use Landlock or seccomp.
 - `gcrab verify` re-hashes the event log and names the first tampered record. `gcrab replay <session>` prints everything that happened, including policy decisions.
 - `gcrab migrate <dir>` imports an OpenClaw or Hermes install (provider, model, system prompt, allowlists, memory); secrets are never copied.
-- Not yet supported: MCP (planned for v0.5), WhatsApp, Discord, plugins, browser automation.
+- On main but not yet in a release: `web_search` (Brave Search API or a self-hosted SearXNG) and `web_fetch` (reads a public page as text). Both are off unless `policy.web_mode` is `ask` or `allow`. `web_fetch` reaches the public internet only, results are framed as untrusted, and after web content enters a turn `exec` and `remember` need operator approval for the rest of that turn.
+- Also on main but not yet in a release: an MCP client for local (stdio) servers, tools only. It is off unless `policy.mcp_mode` is `ask` or `allow`; only tools the operator lists per server are offered; tool definitions can be pinned by fingerprint; results are framed as untrusted. This is how gcrab drives a real browser (for example Playwright MCP, installed by the operator): gcrab itself contains no browser.
+- Not yet supported: MCP over HTTP, MCP prompts, resources and sampling, WhatsApp, Discord, plugins.
 
 ## Docs
 
