@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0a1222">
+<meta name="description" content="gCrab is a small, inspectable, open-source AI agent harness written in Go, designed to be a foundation for children’s creative AI experiences.">
+<title>gCrab: open-source AI agent harness for young creators</title>
+<link rel="canonical" href="https://gcrab.com/">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/plain" href="/llms.txt" title="llms.txt">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="gCrab">
+<meta property="og:url" content="https://gcrab.com/">
+<meta property="og:title" content="gCrab — Let imagination run wild. Not the agent.">
+<meta property="og:description" content="A small, inspectable open-source agent harness, built to sit under creative AI apps for young people. Policy before action, approvals outside the model, spend limits and a hash-chained event log. MIT.">
+<meta property="og:image" content="https://gcrab.com/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="gCrab: Let imagination run wild. Not the agent. The open-source AI agent harness for young creators' apps.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="gCrab — Let imagination run wild. Not the agent.">
+<meta name="twitter:description" content="A small, inspectable open-source agent harness, built to sit under creative AI apps for young people. Policy before action, approvals outside the model, spend limits and a hash-chained event log. MIT.">
+<meta name="twitter:image" content="https://gcrab.com/og.png">
+<meta name="twitter:image:alt" content="gCrab: Let imagination run wild. Not the agent. The open-source AI agent harness for young creators' apps.">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://gcrab.com/#app",
+      "name": "gCrab",
+      "alternateName": "gcrab",
+      "description": "A small, inspectable, open-source AI agent harness written in Go, designed as a foundation for children's creative AI apps: a policy-gated exec tool, out-of-band operator approvals, a hard context budget, a fail-closed daily spend cap and an append-only, hash-chained event log. The child-facing policies shown on gcrab.com are illustrative; gCrab is not a certified child-safety product.",
+      "url": "https://gcrab.com/",
+      "image": "https://gcrab.com/og.png",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Linux, macOS, Windows",
+      "softwareVersion": "0.2.0",
+      "license": "https://opensource.org/licenses/MIT",
+      "isAccessibleForFree": true,
+      "audience": {
+        "@type": "Audience",
+        "audienceType": "Developers building creative AI apps for young people"
+      },
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
+      "downloadUrl": "https://github.com/gcrab/gcrab/releases/tag/v0.2.0",
+      "sameAs": [
+        "https://github.com/gcrab/gcrab"
+      ]
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://gcrab.com/#source",
+      "name": "gCrab source code",
+      "codeRepository": "https://github.com/gcrab/gcrab",
+      "programmingLanguage": "Go",
+      "license": "https://opensource.org/licenses/MIT",
+      "targetProduct": {
+        "@id": "https://gcrab.com/#app"
+      }
+    }
+  ]
+}
+</script>
+<style>
+:root{--bg:#0a1322;--ink:#111e2b;--mint:#8ef0c6;--mint-dark:#197857;--light:#e8f3ef;--muted:#a6b8c9;--line:rgba(173,204,224,.18);--violet:#9d91f3;--white:#fbfdfb}*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:Inter,ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--ink);background:var(--white);line-height:1.55}a{color:inherit;text-decoration:none}button{font:inherit}button:focus-visible,a:focus-visible{outline:3px solid #52ce9c;outline-offset:4px}::selection{background:var(--mint);color:#112c29}.wrap{width:min(1240px,calc(100% - 64px));margin:auto}.site-header{background:#0a1322;color:#eff8fa;position:relative;z-index:5;border-bottom:1px solid rgba(151,182,209,.11)}.nav-inner{height:79px;display:flex;align-items:center;justify-content:space-between;gap:30px}.brand{display:inline-flex;align-items:center;gap:9px;font-size:25px;font-weight:850;letter-spacing:-1.8px;white-space:nowrap;line-height:1}.brand-c{font-weight:650}.brand-dot{color:var(--mint)}.brand-mark{display:inline-flex;align-items:center;justify-content:center;gap:3px;width:38px;height:32px;position:relative;color:var(--mint);filter:drop-shadow(0 0 7px #8ef0c64d)}.brand-mark i{width:8px;height:19px;border:2px solid currentColor;border-right:0;display:block;transform:translateY(-3px);border-radius:3px 0 0 3px}.brand-mark i:last-child{transform:rotate(180deg) translateY(3px)}.brand-mark b{height:16px;width:15px;border-radius:5px;border:2px solid currentColor;display:block;position:relative}.brand-mark b:before,.brand-mark b:after{content:"";position:absolute;bottom:-7px;width:3px;height:6px;border-radius:1px;background:currentColor;transform:rotate(26deg);left:1px}.brand-mark b:after{left:auto;right:1px;transform:rotate(-26deg)}.nav-inner nav{display:flex;gap:29px;align-items:center;margin-left:auto;margin-right:24px;color:#becbd4;font-size:14px;font-weight:600}.nav-inner nav a:hover,.nav-source:hover{color:var(--mint)}.nav-source{display:flex;align-items:center;gap:8px;padding:10px 16px;border:1px solid #36485b;border-radius:9px;font-size:14px;font-weight:700;white-space:nowrap}.nav-toggle{display:none;background:none;color:white;border:1px solid #415367;border-radius:7px;padding:8px 12px}.hero{background:radial-gradient(ellipse at 75% 37%,#15283b 0,#0c192b 36%,#091222 70%);color:#f7fbff;position:relative;overflow:hidden;min-height:690px}.hero-ambient{position:absolute;inset:0;pointer-events:none;background:linear-gradient(105deg,transparent 63%,rgba(119,229,188,.045)),radial-gradient(circle at 78% 48%,rgba(68,237,174,.06),transparent 44%)}.hero::after{content:"";position:absolute;bottom:0;height:1px;background:linear-gradient(90deg,transparent,#78e5b758,transparent);left:0;right:0}.hero-grid{display:grid;grid-template-columns:.92fr 1.18fr;align-items:center;min-height:620px;gap:14px;position:relative;padding:34px 0 20px}.hero-copy{z-index:2;padding:20px 0 35px}.eyebrow,.kicker{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:800;letter-spacing:1.6px;color:#a4e8cc}.seed-dot,.kicker span{width:7px;height:7px;background:#86e6bc;border-radius:50%;box-shadow:0 0 14px #61edb088}.hero h1{font-size:clamp(48px,5.1vw,80px);line-height:1.02;letter-spacing:-.068em;margin:23px 0 23px;max-width:700px;white-space:nowrap}.punctuation{color:var(--mint)}.hero-muted{color:#90acbc}.hero-sub{font-size:clamp(17px,1.5vw,21px);color:#b8c8d5;line-height:1.65;max-width:510px;margin:0 0 31px}.hero-actions{display:flex;gap:12px;flex-wrap:wrap}.button{border-radius:10px;padding:13px 20px;display:inline-flex;gap:12px;align-items:center;justify-content:center;font-weight:780;line-height:1.3;font-size:15px;transition:background .2s ease,transform .2s ease;min-height:47px;white-space:nowrap}.button:hover{transform:translateY(-2px)}.primary{background:#8ceac3;color:#102923;border:1px solid #8ceac3;box-shadow:0 10px 30px #87e9bf22}.primary:hover{background:#b8f7da}.secondary{border:1px solid #536a7d;background:transparent;color:#e2edf2}.secondary:hover{background:#ffffff0e}.arrow-icon{font-size:23px;line-height:12px;font-weight:500}.microline{margin-top:25px;display:flex;align-items:center;gap:7px;color:#9cabbc;flex-wrap:wrap;font-size:12px;font-weight:650}.small-check{color:var(--mint);font-weight:900}.micro-sep{height:3px;width:3px;background:#8099a8;border-radius:50%;margin:0 5px}.hero-art{position:relative;min-width:0;aspect-ratio:800/650;isolation:isolate;align-self:center;overflow:visible}.hero-art canvas{position:absolute;width:100%;height:100%;inset:0;pointer-events:none}.scene-corner,.scene-progress,.scene-caption{position:absolute;font-size:10px;letter-spacing:1.4px;font-weight:700;color:#799bb0;display:flex;align-items:center;gap:8px}.scene-corner{top:3%;left:4%}.scene-corner>span:first-child{color:#b1f1d6;font-size:13px;font-weight:850;letter-spacing:-.7px}.scene-divider{height:11px;width:1px;background:#547183}.idea-card,.policy-card,.output-card{position:absolute;display:flex;align-items:center;gap:10px;border:1px solid #9bb5ca36;padding:11px 13px;border-radius:11px;background:rgba(12,29,47,.88);box-shadow:0 10px 34px #0005;backdrop-filter:blur(8px);max-width:52%;z-index:2;white-space:nowrap}.idea-card{left:0%;top:15%;animation:bob 5s ease-in-out infinite}.idea-spark,.output-symbol{width:34px;height:34px;display:grid;place-items:center;background:#dbd0ff18;color:#c8b5ff;border-radius:8px;font-size:20px;font-weight:800;flex:none}.idea-card small,.policy-card small,.output-card small{font-size:9px;letter-spacing:1.1px;font-weight:850;display:block;color:#92a6ba;line-height:1.4}.idea-card strong,.policy-card strong,.output-card strong{display:block;font-size:13px;font-weight:720;line-height:1.4;color:#eef9f8}.policy-card{top:29%;right:0%;border-color:#81e7bc4f}.live-dot{height:9px;width:9px;background:#8ceac3;border-radius:50%;box-shadow:0 0 17px #87f5c1;animation:pulse 2.4s infinite}.output-card{bottom:19%;right:1%;border-color:#81e7bc39;animation:bob 4.5s ease-in-out .6s infinite}.output-symbol{color:#9beed0;background:#9beed017}.scene-progress{bottom:5%;left:4%;right:4%;justify-content:space-between}.scene-live{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;color:#91a5b8;font-size:9px}.scene-live i{height:6px;width:6px;border-radius:50%;background:#8ceac3}.phase-track{display:flex;flex:1;max-width:175px;gap:4px}.phase-track i{display:block;height:4px;background:#334a58;flex:1;border-radius:5px;transition:.3s}.phase-track i.done{background:#79cca9}.phase-track i.active{background:#acf9d4;box-shadow:0 0 10px #8ceac399}.scene-caption{bottom:0;left:4%;font-size:9px;letter-spacing:.5px;color:#718c9f}.hero-bottom{position:relative;display:flex;justify-content:space-between;gap:20px;border-top:1px solid #62849a24;padding:19px 0 25px;font-size:13px;color:#899eaf;font-weight:650}.section{padding:86px 0}.section h2,.close-section h2{font-size:clamp(36px,4.2vw,61px);line-height:1.12;letter-spacing:-.056em;margin:14px 0 18px;font-weight:780}.section h2 span{color:#52716a}.kicker{color:#367a68;letter-spacing:1.4px}.kicker span{background:#48aa86;box-shadow:none}.mission{background:#f9fcf9;border-bottom:1px solid #dfe9e3}.mission-grid{display:grid;grid-template-columns:.9fr 1.1fr;gap:70px;align-items:start}.mission-text .lead{font-size:clamp(21px,2.3vw,29px);line-height:1.45;color:#142e2b;font-weight:650;letter-spacing:-.03em;margin:0 0 18px}.mission-text p:not(.lead){margin:0 0 20px;max-width:650px;color:#546b66;font-size:17px}.text-link{font-size:15px;font-weight:800;color:#27755b}.text-link span{font-size:19px;vertical-align:-1px;margin-left:4px}.experience{background:#eff5f3}.section-heading{display:flex;justify-content:space-between;align-items:flex-end;gap:30px;margin-bottom:36px}.section-heading h2{margin-bottom:0}.section-heading>p{max-width:385px;color:#546e69;margin:0 0 4px;font-size:17px}.explorer{background:#fff;border:1px solid #dce8e5;border-radius:18px;overflow:hidden;display:grid;grid-template-columns:1.04fr 1.12fr .87fr;box-shadow:0 18px 54px #3553470d;min-height:450px}.explorer>div,.explorer>aside{padding:25px}.panel-title{display:flex;gap:10px;align-items:center;color:#172b2a;font-weight:790;font-size:14px;margin-bottom:22px}.panel-title span{font-size:11px;background:#edf6f1;color:#598775;font-weight:800;letter-spacing:.5px;border-radius:6px;display:grid;place-items:center;width:27px;height:26px}.explorer-input{border-right:1px solid #e4ece8}.scenario-options{display:grid;gap:9px}.scenario{width:100%;display:flex;align-items:center;text-align:left;gap:10px;border:1px solid #e0e9e4;background:#fff;color:#142a25;border-radius:9px;cursor:pointer;padding:12px 10px;transition:all .2s;min-height:68px}.scenario:hover{border-color:#88bdab}.scenario.selected{border-color:#58ad8f;background:#f1faf5;box-shadow:0 0 0 1px #a9d4c54f}.scenario-icon{display:grid;place-items:center;width:34px;height:34px;flex:none;border-radius:8px;font-size:23px;font-weight:600}.rover-icon{background:#e9e7fa;color:#705bc7}.share-icon{background:#e7f3f2;color:#218171}.files-icon{background:#faeae2;color:#ab6542}.scenario strong{font-size:13px;font-weight:750;display:block;line-height:1.4}.scenario small{display:block;color:#647871;font-size:11px;margin-top:2px;line-height:1.3}.scenario-chevron{margin-left:auto;color:#6e847c;font-size:20px}.demo-disclaimer{margin:18px 1px 0;color:#647973;font-size:12px;line-height:1.5}.flow-panel{background:#f6f9f7;border-right:1px solid #e4ece8}.flow-diagram{display:grid;justify-items:center}.flow-card{width:100%;border:1px solid #dbe6e2;background:#fff;border-radius:9px;padding:12px;display:flex;align-items:center;gap:9px;min-height:62px;transition:.3s}.flow-icon{display:grid;place-items:center;background:#eef4f1;color:#527d6f;border-radius:7px;width:32px;height:32px;font-size:21px;font-weight:750;flex:none}.gate-icon{font:700 16px/1.4 ui-monospace,"SFMono-Regular",monospace;letter-spacing:-3px;color:#4e806a}.flow-card small{display:block;color:#708782;font-weight:800;font-size:9px;letter-spacing:.8px;margin-bottom:2px}.flow-card strong{display:block;font-size:14px;line-height:1.25;color:#243d34}.flow-card.decision{border-color:#85bdab;box-shadow:0 0 0 2px #85bdab17}.connector{height:20px;display:grid;place-items:center;width:3px;background:#d2e1d9;position:relative}.connector i{position:absolute;border-radius:4px;background:#73bb9e;width:5px;height:6px;animation:flow 1.7s linear infinite}.result.allowed{background:#e9f8f0;border-color:#91cdb1}.result.allowed .flow-icon{background:#d8efdf;color:#2c8e68}.result.review{background:#fff8e8;border-color:#dcc18a}.result.review .flow-icon{background:#f9ebc6;color:#9c742b}.result.denied{background:#fcf0ed;border-color:#d7aaa0}.result.denied .flow-icon{background:#f5dcd6;color:#ab5041}.log-preview{background:#14291e;margin-top:20px;padding:12px 13px;border-radius:8px;color:#86cba6;overflow:hidden}.log-preview>div{display:flex;align-items:center;gap:6px;font-size:10px;margin-bottom:8px;white-space:nowrap}.log-preview strong{color:#cae9d4;font-size:11px}.log-label{margin-left:auto;color:#77998c;font-size:8px;font-weight:800}.log-dot{width:6px;height:6px;border-radius:50%;background:#7ae1a5}.log-preview code{font:11px/1.7 ui-monospace,SFMono-Regular,monospace;display:block;white-space:nowrap;color:#9fcaaf}.explorer-outcome{display:flex;flex-direction:column}.outcome-badge{display:inline-flex;gap:7px;align-items:center;padding:7px 9px;border-radius:6px;font-size:11px;font-weight:800;align-self:flex-start;margin:3px 0 19px}.outcome-badge.allowed{background:#e8f8ee;color:#247454}.outcome-badge.review{background:#fef3d6;color:#946a23}.outcome-badge.denied{background:#fae9e3;color:#a45040}.outcome-badge span:first-child{width:7px;height:7px;border-radius:50%;background:currentColor}.explorer-outcome h3{font-size:26px;letter-spacing:-.045em;line-height:1.15;margin:0 0 14px}.explorer-outcome>p{font-size:15px;color:#61736b;margin:0 0 26px}.outcome-rule{background:#f0f5f2;border-radius:8px;display:flex;gap:10px;padding:13px;margin-top:auto}.outcome-rule>span{font-family:monospace;font-size:17px;font-weight:800;color:#4d9276;letter-spacing:-3px}.outcome-rule p{margin:0;font-size:12px;line-height:1.5;color:#517064}.foundation{background:#fff}.feature-grid{display:grid;grid-template-columns:repeat(3,1fr);border:1px solid #dfe8e4;border-radius:14px;overflow:hidden}.feature{padding:26px 29px;min-height:220px;border-bottom:1px solid #dfe8e4;border-right:1px solid #dfe8e4;display:flex;flex-direction:column}.feature:nth-child(3n){border-right:0}.feature:nth-child(n+4){border-bottom:0}.feature-mark{font:700 22px/1 ui-monospace,SFMono-Regular,monospace;color:#347e62;background:#edf6f0;border:1px solid #dae9df;border-radius:8px;width:max-content;min-width:43px;height:42px;display:grid;place-items:center;padding:0 9px;letter-spacing:-2px}.feature-mark span{font-size:14px;letter-spacing:0}.feature h3{font-size:18px;line-height:1.2;letter-spacing:-.5px;margin:20px 0 8px}.feature p{color:#5c6f65;font-size:15px;margin:0 0 17px;line-height:1.6}.feature-foot{font-size:11px;color:#477c65;font-weight:800;text-transform:uppercase;letter-spacing:.6px;margin-top:auto}.foundation-note{margin-top:24px;display:flex;justify-content:space-between;align-items:center;gap:20px;background:#edf6f0;border:1px solid #dbeae0;border-radius:12px;padding:24px 28px}.foundation-note strong{font-size:18px;letter-spacing:-.4px}.foundation-note p{color:#526a60;font-size:14px;margin:5px 0 0;max-width:660px}.light-button{color:#2b7157;border-color:#91b9a7}.light-button:hover{background:#d7eee0}.builders{background:#102421;color:#f1faf5;position:relative;overflow:hidden}.builders::before{content:"";position:absolute;inset:0;background:radial-gradient(ellipse at 77% 49%,#38655250,transparent 55%);pointer-events:none}.builder-grid{display:grid;grid-template-columns:.95fr 1.05fr;gap:60px;align-items:center;position:relative}.builders .kicker,.close-section .kicker{color:#91d7b9}.builders .kicker span,.close-section .kicker span{background:#86e6bc}.builders h2 span{color:#90c7b3}.builder-copy>p{color:#b5cfc3;max-width:520px;font-size:17px;margin:0 0 23px}.ecosystem-diagram{padding:27px 18px;border-radius:15px;border:1px solid #5c8a7955;background:linear-gradient(145deg,#1b392e80,#172b29c9);position:relative}.eco-top,.eco-bottom{display:grid;grid-template-columns:repeat(3,1fr);gap:11px}.eco-app{height:100px;border-radius:9px;background:#254538;border:1px solid #5279647a;padding:10px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}.app-glyph{font-size:26px;line-height:1.1;padding-bottom:7px}.app-glyph.violet{color:#c2a9f2}.app-glyph.yellow{color:#f4d98e}.app-glyph.mint{color:#8ef0c6}.eco-app strong{font-size:13px;color:#e5f2e9;letter-spacing:-.15px}.eco-app small{font-size:10px;color:#a8beaf}.eco-lines{display:grid;grid-template-columns:repeat(3,1fr);justify-items:center;height:30px;margin:0 8px}.eco-lines i{position:relative;width:1px;background:#76c19e80;height:30px}.eco-lines i:before{content:"";height:5px;width:5px;background:#8ae9bc;box-shadow:0 0 8px #8ae9bc;position:absolute;left:-2px;top:0;animation:flow 1.7s linear infinite}.eco-lines i:nth-child(2):before{animation-delay:.4s}.eco-lines i:nth-child(3):before{animation-delay:.8s}.eco-middle{display:flex;align-items:center;gap:10px;padding:18px 16px;border-radius:9px;border:1px solid #88d1a9;background:#284f3d;box-shadow:0 0 35px #82e6af13}.eco-middle strong{font-size:21px;font-weight:850;line-height:1;display:block;letter-spacing:-1px}.eco-middle small{display:block;color:#a7c9b7;font-size:11px}.eco-control{font:700 10px ui-monospace,monospace;color:#a9e7c7;margin-left:auto;letter-spacing:.1px;white-space:nowrap}.eco-bottom div{border:1px solid #416853;border-radius:8px;color:#aac6b2;background:#1b352d;padding:12px 5px;font-size:12px;font-weight:650;text-align:center}.ecosystem-diagram>p{color:#8ba99a;font-size:11px;margin:16px 0 0;text-align:center}.close-section{background:#0a1917;color:white;padding:70px 0}.close-grid{display:flex;justify-content:space-between;align-items:center;gap:30px}.close-section h2{font-size:clamp(36px,4vw,56px)}.close-section p{color:#a1b9ac;font-size:17px;margin-bottom:0;max-width:550px}footer{background:#081614;color:#b8cbc2;border-top:1px solid #29443a;padding:24px 0}.footer-inner{display:flex;justify-content:space-between;align-items:center;gap:25px}.footer-inner>span{font-size:12px;color:#819b8e}.footer-inner>div{display:flex;gap:20px;font-size:13px;font-weight:650}.footer-inner a:hover{color:var(--mint)}@keyframes bob{0%,100%{transform:translateY(0)}50%{transform:translateY(-5px)}}@keyframes pulse{0%,100%{box-shadow:0 0 8px #87f5c1}50%{box-shadow:0 0 19px #87f5c1}}@keyframes flow{from{top:0;opacity:0}20%{opacity:1}80%{opacity:1}to{top:calc(100% - 5px);opacity:0}}@media(max-width:1100px){.wrap{width:calc(100% - 48px)}.hero h1{font-size:clamp(45px,5.7vw,66px)}.hero-grid{min-height:575px;grid-template-columns:.95fr 1.05fr}.hero{min-height:0}.hero-art{aspect-ratio:800/650}.idea-card,.policy-card,.output-card{padding:9px 10px;gap:7px}.idea-card strong,.policy-card strong,.output-card strong{font-size:11px}.idea-card small,.policy-card small,.output-card small{font-size:8px}.idea-spark,.output-symbol{width:27px;height:27px}.section{padding:72px 0}.explorer>div,.explorer>aside{padding:20px}.log-preview code{font-size:10px}.builder-grid{gap:30px}}@media(max-width:850px){.nav-inner nav{display:none;position:absolute;top:75px;left:0;right:0;background:#0a1322;padding:20px 24px;flex-direction:column;align-items:flex-start;gap:16px;margin:0;border-top:1px solid #263e50}.nav-inner nav.open{display:flex}.nav-toggle{display:block;margin-left:auto}.nav-inner{gap:12px;height:75px}.nav-source{font-size:12px;padding:10px 12px}.hero-grid{grid-template-columns:1fr;padding-top:55px;gap:0}.hero-copy{padding:0 0 15px}.hero h1{font-size:clamp(52px,9.3vw,78px);white-space:normal}.hero-sub{max-width:580px}.hero-art{width:min(100%,650px);margin:auto;aspect-ratio:800/630}.hero-bottom{margin-top:8px}.mission-grid,.builder-grid{grid-template-columns:1fr;gap:25px}.section-heading{align-items:flex-start;flex-direction:column;gap:15px}.section-heading p{max-width:660px}.explorer{grid-template-columns:1fr 1.2fr}.explorer-outcome{grid-column:1/-1;border-top:1px solid #e4ece8}.explorer-input,.flow-panel{border-bottom:0}.explorer-outcome .outcome-rule{max-width:500px}.feature-grid{grid-template-columns:repeat(2,1fr)}.feature:nth-child(3n){border-right:1px solid #dfe8e4}.feature:nth-child(2n){border-right:0}.feature:nth-child(n+4){border-bottom:1px solid #dfe8e4}.feature:nth-child(n+5){border-bottom:0}.ecosystem-diagram{width:100%;max-width:650px}.close-grid{align-items:flex-start;flex-direction:column}.footer-inner{flex-wrap:wrap}.footer-inner>span{order:3;flex-basis:100%}}@media(max-width:540px){.wrap{width:calc(100% - 32px)}.nav-inner{height:65px}.brand{font-size:23px}.brand-mark{transform:scale(.9);transform-origin:center}.nav-inner nav{top:65px}.nav-source{font-size:11px;padding:8px}.nav-toggle{font-size:12px;padding:7px 10px}.hero-grid{padding-top:38px}.hero h1{font-size:50px;letter-spacing:-.06em;margin:18px 0 15px}.eyebrow{font-size:10px;letter-spacing:.75px}.hero-sub{font-size:17px;margin-bottom:24px}.hero-actions{gap:8px}.button{font-size:13px;padding:13px 14px}.microline{font-size:11px}.hero-art{margin-top:15px;aspect-ratio:800/700}.scene-corner{font-size:7px;top:3%;left:1%}.scene-corner>span:first-child{font-size:10px}.idea-card{top:15%;left:-1%}.policy-card{right:-1%;top:30%}.output-card{bottom:17%;right:-1%}.idea-card,.policy-card,.output-card{max-width:66%;padding:6px 7px;gap:5px;backdrop-filter:none}.idea-card strong,.policy-card strong,.output-card strong{font-size:10px}.idea-card small,.policy-card small,.output-card small{font-size:7px;letter-spacing:.5px}.idea-spark,.output-symbol{width:23px;height:23px;font-size:15px}.scene-progress{bottom:4%;left:1%;right:1%;font-size:8px}.scene-caption{left:1%;font-size:8px}.scene-live{font-size:8px}.hero-bottom{font-size:11px;display:block;line-height:1.6;padding:12px 0 20px}.hero-bottom span{display:block}.section{padding:52px 0}.section h2{font-size:38px}.kicker{font-size:10px}.mission-text .lead{font-size:23px}.mission-text p:not(.lead),.section-heading>p,.builder-copy>p{font-size:16px}.explorer{display:block}.explorer>div,.explorer>aside{padding:19px}.explorer-input,.flow-panel{border-right:0;border-bottom:1px solid #dfe8e4}.explorer-outcome{border-top:0}.scenario strong{font-size:14px}.scenario small{font-size:12px}.flow-card strong{font-size:15px}.log-preview code{font-size:11px}.feature-grid{grid-template-columns:1fr}.feature,.feature:nth-child(2n),.feature:nth-child(3n),.feature:nth-child(n+4),.feature:nth-child(n+5){border-right:0;border-bottom:1px solid #dfe8e4;min-height:0;padding:22px}.feature:last-child{border-bottom:0}.feature h3{margin-top:15px}.foundation-note{display:block;padding:19px}.foundation-note>.button{margin-top:15px}.ecosystem-diagram{padding:18px 10px}.eco-top,.eco-bottom{gap:5px}.eco-app{height:86px;padding:5px}.eco-app strong{font-size:12px}.eco-app small{font-size:9px}.eco-middle{padding:12px 8px;gap:5px}.eco-control{font-size:8px}.eco-bottom div{font-size:10px}.close-section{padding:48px 0}.close-section h2{font-size:37px}.footer-inner>div{gap:10px;font-size:11px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;scroll-behavior:auto!important;transition:none!important}}
+
+.outcome-rule>span{white-space:nowrap;flex:none;letter-spacing:-2px}.feature-mark{display:flex;justify-content:center;align-items:center;gap:3px}
+
+</style>
+</head>
+<body>
+<header class="site-header">
+  <div class="wrap nav-inner">
+    <a class="brand" href="#" aria-label="gCrab home"><span class="brand-mark" aria-hidden="true"><i></i><b></b><i></i></span><span>g<span class="brand-c">C</span>rab<span class="brand-dot">.</span></span></a>
+    <button class="nav-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="navigation">Menu</button>
+    <nav id="navigation" aria-label="Main navigation">
+      <a href="#mission">Mission</a><a href="#explore">How it works</a><a href="#foundation">Architecture</a><a href="#builders">For builders</a>
+    </nav>
+    <a class="nav-source" href="https://github.com/gcrab/gcrab">View source</a>
+  </div>
+</header>
+<main>
+<section class="hero" aria-labelledby="hero-heading">
+  <div class="hero-ambient"></div>
+  <div class="wrap hero-grid">
+    <div class="hero-copy">
+      <div class="eyebrow"><span class="seed-dot"></span> AI INFRASTRUCTURE FOR YOUNG CREATORS</div>
+      <h1 id="hero-heading">Let imagination<br>run wild<span class="punctuation">.</span><br><span class="hero-muted">Not the agent.</span></h1>
+      <p class="hero-sub">A dependable AI agent harness built around a simple belief: kids should be free to create, and the software helping them should have clear boundaries.</p>
+      <div class="hero-actions"><a class="button primary" href="#explore">Explore the harness</a><a class="button secondary" href="#mission">Our mission</a></div>
+      <div class="microline"><span class="small-check">✓</span> Inspectable by design <span class="micro-sep"></span> <span class="small-check">✓</span> Human-controlled execution</div>
+    </div>
+    <div class="hero-art" role="img" aria-label="Animated concept: a child's idea for a moon rover enters gCrab's protected creative workspace, is evaluated against policy, and becomes an approved creative project.">
+      <canvas id="hero-canvas" width="800" height="620" aria-hidden="true"></canvas>
+      <div class="scene-corner"><span>gCrab</span><span class="scene-divider"></span> CREATIVE WORKSPACE</div>
+      <div class="idea-card"><div class="idea-spark">✦</div><div><small>THE IDEA</small><strong>Build a moon rover!</strong></div></div>
+      <div class="policy-card"><span class="live-dot"></span><div><small>POLICY GATE</small><strong id="gate-status">Evaluating request</strong></div></div>
+      <div class="output-card"><div class="output-symbol">✓</div><div><small>CREATION</small><strong id="creation-status">Ready to build</strong></div></div>
+      <div class="scene-progress"><span class="scene-live"><i></i> CONCEPT DEMO</span><div class="phase-track"><i></i><i></i><i></i><i></i></div><span id="phase-text">IDEA</span></div>
+      <div class="scene-caption">Illustrative workflow · not a live agent</div>
+    </div>
+  </div>
+  <div class="wrap hero-bottom"><span>Designed to put control outside the model.</span><span>Wonder for kids. Confidence for adults.</span></div>
+</section>
+
+<section id="mission" class="mission section">
+  <div class="wrap mission-grid">
+    <div><div class="kicker"><span></span> THE MISSION</div><h2>More discovery.<br>Less uncertainty.</h2></div>
+    <div class="mission-text"><p class="lead">The next generation deserves AI that helps them turn curiosity into capability—not systems they have to learn to distrust.</p><p>gCrab is intended to be the foundation beneath creative AI products for children. An application can make the experience magical; the harness can keep tool use, permissions and records explicit.</p><a href="#foundation" class="text-link">See the engineering foundation</a></div>
+  </div>
+</section>
+
+<section id="explore" class="experience section">
+  <div class="wrap">
+    <div class="section-heading"><div><div class="kicker"><span></span> A DIFFERENT KIND OF AUTONOMY</div><h2>Curiosity in.<br><span>Accountable action out.</span></h2></div><p>The model proposes. The harness governs. People remain in control.</p></div>
+    <div class="explorer">
+      <aside class="explorer-input">
+        <div class="panel-title"><span>01</span> Pick a situation</div>
+        <div class="scenario-options" role="group" aria-label="Example requests">
+          <button class="scenario selected" aria-pressed="true" data-scenario="rover"><span class="scenario-icon rover-icon">✦</span><span><strong>Make a moon rover</strong><small>Creative task</small></span><span class="scenario-chevron">›</span></button>
+          <button class="scenario" aria-pressed="false" data-scenario="share"><span class="scenario-icon share-icon">↗</span><span><strong>Share my project</strong><small>External action</small></span><span class="scenario-chevron">›</span></button>
+          <button class="scenario" aria-pressed="false" data-scenario="files"><span class="scenario-icon files-icon">⌑</span><span><strong>Open a private file</strong><small>Outside allowed scope</small></span><span class="scenario-chevron">›</span></button>
+        </div>
+        <p class="demo-disclaimer">Illustrative child-facing policies. Actual rules depend on the application and its configuration.</p>
+      </aside>
+      <div class="flow-panel">
+        <div class="panel-title"><span>02</span> Follow the request</div>
+        <div class="flow-diagram">
+          <div class="flow-card request"><span class="flow-icon">✧</span><div><small>USER REQUEST</small><strong id="request-text">Build a moon rover</strong></div></div>
+          <div class="connector"><i></i></div>
+          <div class="flow-card decision"><span class="flow-icon gate-icon">[ ]</span><div><small>GCRAB POLICY</small><strong id="decision-text">Within permitted scope</strong></div></div>
+          <div class="connector"><i></i></div>
+          <div class="flow-card result allowed" id="result-card"><span class="flow-icon" id="result-icon">✓</span><div><small id="result-label">PERMITTED ACTION</small><strong id="result-text">Create in the workspace</strong></div></div>
+        </div>
+        <div class="log-preview"><div><span class="log-dot"></span><strong>Illustrative event log</strong><span class="log-label">REPLAYABLE</span></div><code id="log-lines">request.received  ·  project.create<br>policy.evaluated  ·  allow<br>action.completed  ·  workspace</code></div>
+      </div>
+      <aside class="explorer-outcome">
+        <div class="panel-title"><span>03</span> See the outcome</div>
+        <div id="outcome-badge" class="outcome-badge allowed"><span id="outcome-dot"></span><span id="outcome-state">Within scope</span></div>
+        <h3 id="outcome-title">Create with confidence.</h3>
+        <p id="outcome-description">The allowed creative task can proceed using the tools and workspace made available to the agent.</p>
+        <div class="outcome-rule"><span>[ ]</span><p id="outcome-rule">The application defines the boundaries. The runtime evaluates applicable policy.</p></div>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<section id="foundation" class="foundation section">
+  <div class="wrap">
+    <div class="section-heading"><div><div class="kicker"><span></span> THE ENGINEERING FOUNDATION</div><h2>Trust is an architecture,<br>not a personality trait.</h2></div><p>Build on the documented gCrab runtime. Its current design principles prioritize explicit action, limits and observable execution.</p></div>
+    <div class="feature-grid">
+      <article class="feature"><div class="feature-mark">[✓]</div><h3>Policy before action</h3><p>Execution is evaluated by the policy engine. The model does not get to approve its own command.</p><span class="feature-foot">Execution policy</span></article>
+      <article class="feature"><div class="feature-mark">01<span>→</span>02</div><h3>Replayable history</h3><p>Actions are recorded in a linked, append-only event log so operators can inspect what happened and replay the sequence.</p><span class="feature-foot">Hash-chained history</span></article>
+      <article class="feature"><div class="feature-mark"><span>8K</span></div><h3>Real resource limits</h3><p>A hard context budget (8K tokens by default) and configurable spending limits help keep the agent's resource use predictable.</p><span class="feature-foot">Token and spend budgets</span></article>
+      <article class="feature"><div class="feature-mark">[·]</div><h3>Bounded file access</h3><p>File tools are constrained to an assigned workspace. Command execution is policy-constrained; it is not an OS sandbox.</p><span class="feature-foot">Workspace boundaries</span></article>
+      <article class="feature"><div class="feature-mark">✋</div><h3>Meaningful approvals</h3><p>Operator approval is requested outside model output, rather than treating the model's own consent as authorization.</p><span class="feature-foot">Human oversight</span></article>
+      <article class="feature"><div class="feature-mark">∅</div><h3>Deny by default</h3><p>The runtime's documented channel controls require explicit access configuration, instead of opening channels to all users.</p><span class="feature-foot">Channel access controls</span></article>
+    </div>
+    <div class="foundation-note"><div><strong>Small by choice. Transparent by design.</strong><p>The underlying runtime is a narrow-waist Go agent. Its embedding API is experimental and not yet in a release, and its documented controls are a starting point, not a child-safety certification.</p></div><a class="button secondary light-button" href="https://pkg.go.dev/github.com/gcrab/gcrab">Read the runtime design</a></div>
+  </div>
+</section>
+
+<section id="builders" class="builders section">
+  <div class="wrap builder-grid">
+    <div class="builder-copy"><div class="kicker"><span></span> ONE HARNESS, MANY EXPERIENCES</div><h2>Let the apps be magical.<br><span>Let the runtime be predictable.</span></h2><p>gCrab's child-focused direction is designed for products that help young people make, learn and discover. An underlying harness can support consistent boundaries without making each creative application reinvent them.</p><a class="button primary" href="https://github.com/gcrab/gcrab">Explore the source</a></div>
+    <div class="ecosystem-diagram" aria-label="Conceptual architecture with creative applications above gCrab and model and tools below">
+      <div class="eco-top"><div class="eco-app"><span class="app-glyph violet">✦</span><strong>Inventling</strong><small>Explore ideas</small></div><div class="eco-app"><span class="app-glyph yellow">⌘</span><strong>Maker apps</strong><small>Make things</small></div><div class="eco-app"><span class="app-glyph mint">＋</span><strong>Your app</strong><small>New experiences</small></div></div>
+      <div class="eco-lines"><i></i><i></i><i></i></div>
+      <div class="eco-middle"><span class="brand-mark mini" aria-hidden="true"><i></i><b></b><i></i></span><div><strong>gCrab</strong><small>Agent harness</small></div><span class="eco-control">POLICY · LIMITS · LOGS</span></div>
+      <div class="eco-lines lower"><i></i><i></i><i></i></div>
+      <div class="eco-bottom"><div>AI model</div><div>Allowed tools</div><div>Workspace</div></div><p>Conceptual product ecosystem</p>
+    </div>
+  </div>
+</section>
+<section class="close-section">
+  <div class="wrap close-grid"><div><div class="kicker"><span></span> OUR NORTH STAR</div><h2>Make possibility bigger.<br>Keep permission intentional.</h2><p>AI should make it easier to become a creator. The infrastructure should make it easier to act responsibly.</p></div><a class="button primary" href="#explore">Explore the mission</a></div>
+</section>
+</main>
+<footer><div class="wrap footer-inner"><a class="brand" href="#"><span class="brand-mark" aria-hidden="true"><i></i><b></b><i></i></span><span>g<span class="brand-c">C</span>rab<span class="brand-dot">.</span></span></a><span>AI infrastructure for young creators.</span><div><a href="#mission">Mission</a><a href="#foundation">Architecture</a><a href="https://github.com/gcrab/gcrab">Source</a></div></div></footer>
+<script>
+(() => {
+'use strict';
+const $ = (s) => document.querySelector(s);
+const nav = $('#navigation'), navToggle = $('.nav-toggle');
+navToggle.addEventListener('click', () => { const open = nav.classList.toggle('open'); navToggle.setAttribute('aria-expanded', String(open)); });
+nav.querySelectorAll('a').forEach(a=>a.addEventListener('click',()=>{nav.classList.remove('open');navToggle.setAttribute('aria-expanded','false');}));
+const scenarios = {
+ rover:{request:'Build a moon rover',decision:'Within permitted scope',label:'PERMITTED ACTION',result:'Create in the workspace',mode:'allowed',icon:'✓',state:'Within scope',title:'Create with confidence.',desc:'The allowed creative task can proceed using the tools and workspace made available to the agent.',rule:'The application defines the boundaries. The runtime evaluates applicable policy.',log:['request.received  ·  project.create','policy.evaluated  ·  allow','action.completed  ·  workspace']},
+ share:{request:'Share my project',decision:'Operator approval needed',label:'HUMAN REVIEW',result:'Pause until approved',mode:'review',icon:'?',state:'Requires approval',title:'Pause at the right moment.',desc:'A child-facing app can require an operator to approve external sharing rather than allowing the model to decide by itself.',rule:'Sensitive actions should require an explicit, independently authorized permission.',log:['request.received  ·  project.share','policy.evaluated  ·  review','approval.requested  ·  operator']},
+ files:{request:'Open a private file',decision:'Outside permitted workspace',label:'BLOCKED ACTION',result:'Action does not execute',mode:'denied',icon:'×',state:'Outside scope',title:'Keep the boundary intact.',desc:'File tools should only reach the assigned workspace. A request outside that configured boundary is refused.',rule:'A questionable request should not turn into an unrestricted action.',log:['request.received  ·  file.open','policy.evaluated  ·  deny','action.blocked  ·  out_of_scope']}
+};
+const logEl=$('#log-lines');
+function selectScenario(name){
+ const s=scenarios[name]; if(!s)return;
+ document.querySelectorAll('.scenario').forEach(b=>{let chosen=b.dataset.scenario===name;b.classList.toggle('selected',chosen);b.setAttribute('aria-pressed',String(chosen));});
+ const fields={'#request-text':'request','#decision-text':'decision','#result-label':'label','#result-text':'result','#result-icon':'icon','#outcome-state':'state','#outcome-title':'title','#outcome-description':'desc','#outcome-rule':'rule'};
+ for(const [id,k] of Object.entries(fields)) $(id).textContent=s[k];
+ ['allowed','review','denied'].forEach(c=>{$('#result-card').classList.remove(c);$('#outcome-badge').classList.remove(c);});
+ $('#result-card').classList.add(s.mode);$('#outcome-badge').classList.add(s.mode);
+ logEl.replaceChildren();
+ s.log.forEach((line,i)=>{if(i)logEl.append(document.createElement('br'));logEl.append(document.createTextNode(line));});
+}
+document.querySelectorAll('.scenario').forEach(b=>b.addEventListener('click',()=>selectScenario(b.dataset.scenario)));
+const canvas=$('#hero-canvas'), ctx=canvas.getContext('2d');
+if(!ctx)return;
+const w=800,h=650;let dpr=1,scale=1,ox=0,oy=0;
+const reduce=matchMedia('(prefers-reduced-motion: reduce)');
+const phaseNames=['IDEA','POLICY','BUILD','CREATE'];
+const gateTexts=['Waiting for idea','Scope checked','Permitted tools','Ready for next idea'];
+const creationTexts=['Awaiting request','Permission set','Building rover','Rover complete'];
+const phases=[...document.querySelectorAll('.phase-track i')];
+let lastPhase=-1;
+function resize(){const r=canvas.getBoundingClientRect();dpr=Math.min(2,window.devicePixelRatio||1);canvas.width=Math.round(r.width*dpr);canvas.height=Math.round(r.height*dpr);scale=Math.min(canvas.width/w,canvas.height/h);ox=(canvas.width-w*scale)/2;oy=(canvas.height-h*scale)/2;}
+function rrect(x,y,ww,hh,rr){ctx.beginPath();ctx.roundRect(x,y,ww,hh,rr);}
+function fillR(x,y,ww,hh,rr,color){rrect(x,y,ww,hh,rr);ctx.fillStyle=color;ctx.fill();}
+function strokeR(x,y,ww,hh,rr,color,width=1){rrect(x,y,ww,hh,rr);ctx.strokeStyle=color;ctx.lineWidth=width;ctx.stroke();}
+function line(points,color,width=1){ctx.beginPath();points.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));ctx.strokeStyle=color;ctx.lineWidth=width;ctx.stroke();}
+function ellipse(x,y,rx,ry,color,width=0){ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,Math.PI*2);if(width){ctx.strokeStyle=color;ctx.lineWidth=width;ctx.stroke();}else{ctx.fillStyle=color;ctx.fill();}}
+function poly(p,c,s=null,sw=1){ctx.beginPath();p.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y));ctx.closePath();ctx.fillStyle=c;ctx.fill();if(s){ctx.strokeStyle=s;ctx.lineWidth=sw;ctx.stroke();}}
+function glowDot(x,y,r,color='#88f5c5',alpha=1){ctx.save();ctx.globalAlpha=alpha;ctx.shadowColor=color;ctx.shadowBlur=18;ellipse(x,y,r,r,color);ctx.restore();}
+function grad(x1,y1,x2,y2,stops){const g=ctx.createLinearGradient(x1,y1,x2,y2);for(const [a,b] of stops)g.addColorStop(a,b);return g;}
+function radial(x,y,r,stops){const g=ctx.createRadialGradient(x,y,0,x,y,r);for(const [a,b] of stops)g.addColorStop(a,b);return g;}
+function txt(s,x,y,color,size=12,align='left'){ctx.font='700 '+size+'px ui-monospace, SFMono-Regular,monospace';ctx.textAlign=align;ctx.fillStyle=color;ctx.fillText(s,x,y);}
+function stage(){
+ const p=[[400,291],[702,410],[400,555],[98,410]], q=p.map(([x,y])=>[x,y+25]);
+ ellipse(404,557,240,32,'rgba(0,0,0,.27)');
+ poly([p[3],p[2],q[2],q[3]],grad(100,430,400,580,[[0,'#162f3a'],[1,'#11202d']]),'#6aa99238',1);
+ poly([p[2],p[1],q[1],q[2]],grad(400,545,700,420,[[0,'#122633'],[1,'#234a4b']]),'#6aa99238',1);
+ poly(p,grad(400,290,400,555,[[0,'#183b3c'],[.48,'#17353a'],[1,'#122d36']]),'#73bca279',1.5);
+ ctx.save();ctx.beginPath();p.forEach((a,i)=>i?ctx.lineTo(...a):ctx.moveTo(...a));ctx.closePath();ctx.clip();
+ for(let i=-7;i<=7;i++){line([[400-302+i*43,410+i*20],[400+i*43,555+i*20]],'#76baa117',1);line([[400-302+i*43,410-i*20],[400+i*43,291-i*20]],'#76baa117',1);}
+ ctx.restore();
+ line([[98,411],[400,555],[702,410]],'#8fd9bf8c',2);
+ line([[137,431],[400,558],[663,431]],'#a3efc123',1);
+ // stage corner indicator lights
+ for(const [x,y] of [[98,410],[400,291],[702,410],[400,555]])glowDot(x,y,3,'#86e6bd',.8);
+ // inner base
+ ellipse(400,431,222,87,'#071e2660');ellipse(400,420,222,87,'#76d1ae44',1.5);ellipse(400,420,205,80,'#9af8ce21',1);
+ ellipse(400,420,165,65,'#abf4ca10',1);ellipse(400,420,112,44,'#abf4ca15',1);
+}
+function dome(t){
+ // rear glass shell and protective hemisphere
+ ctx.save();
+ ctx.beginPath();ctx.moveTo(177,418);ctx.bezierCurveTo(176,151,624,151,623,418);ctx.bezierCurveTo(612,461,466,496,400,499);ctx.bezierCurveTo(331,496,184,459,177,418);
+ ctx.fillStyle=grad(400,168,400,500,[[0,'rgba(141,242,203,.07)'],[.48,'rgba(106,234,198,.025)'],[1,'rgba(131,239,196,.045)']]);ctx.fill();
+ ctx.strokeStyle='rgba(132,238,196,.28)';ctx.lineWidth=1.4;ctx.stroke();
+ ctx.beginPath();ctx.moveTo(177,418);ctx.bezierCurveTo(176,151,624,151,623,418);ctx.strokeStyle='rgba(139,232,193,.61)';ctx.lineWidth=2.2;ctx.shadowColor='#8af0ba';ctx.shadowBlur=8;ctx.stroke();ctx.shadowBlur=0;
+ for(let j=1;j<=3;j++){const f=j/4;ctx.beginPath();const ry=42+38*f;const rx=89+130*f;ctx.ellipse(400,418-f*110,rx,ry,0,Math.PI,Math.PI*2);ctx.strokeStyle='rgba(137,232,196,.1)';ctx.lineWidth=1;ctx.stroke();}
+ ctx.beginPath();ctx.moveTo(400,218);ctx.bezierCurveTo(296,269,280,337,293,448);ctx.moveTo(400,218);ctx.bezierCurveTo(504,269,520,337,507,448);ctx.strokeStyle='#8ce7c01c';ctx.stroke();
+ ctx.restore();
+ // teal perimeter scan
+ ctx.save();ctx.setLineDash([8,10]);ctx.lineDashOffset=-t*22;ellipse(400,419,223,87,'#9ef6ca73',1.5);ctx.restore();
+ const a=t*.62;for(let i=0;i<3;i++){let ang=a+2.094*i;glowDot(400+223*Math.cos(ang),419+87*Math.sin(ang),3,'#9cf5ca',.8);}
+}
+function crab(t){
+ const bob=Math.sin(t*2.4)*4,cy=352+bob;
+ // feet, shadow and jointed legs
+ ellipse(401,425,91,24,'#0007');
+ for(const side of [-1,1]){
+   for(let j=0;j<3;j++){let x=400+side*(46+j*13),y=cy+18+j*9,lx=400+side*(78+j*17),ly=cy+45+j*4+Math.sin(t*1.7+j)*2;
+   line([[x,y],[lx-11*side,ly-13],[lx,ly]],'#101e2c',13);line([[x,y],[lx-11*side,ly-13],[lx,ly]],'#6f9fa7',7);line([[lx-11*side,ly-13],[lx,ly]],'#b1cfd0',3);ellipse(lx,ly,9,4,'#8cafa7');}
+ }
+ // bracket claws, chunky mechanical arms
+ for(const side of [-1,1]){
+  let ax=400+side*92,ay=cy-6+Math.sin(t*2+side)*5;
+  line([[400+side*55,cy+5],[ax-side*15,ay+19],[ax+side*8,ay]],'#0b1521',23);
+  line([[400+side*55,cy+5],[ax-side*15,ay+19],[ax+side*8,ay]],grad(300,300,500,400,[[0,'#aacdd0'],[1,'#456c78']]),14);
+  ellipse(ax+side*8,ay,11,11,'#304d58');ellipse(ax+side*8,ay,6,6,'#87baa9');
+  ctx.save();ctx.translate(ax+side*21,ay-18);ctx.scale(side,1);ctx.rotate(Math.sin(t*2+side)*.09);
+  // "[" or "]" engineered claw silhouette
+  ctx.lineJoin='round';ctx.lineCap='round';line([[20,-21],[-5,-21],[-5,23],[20,23]],'#081522',23);line([[20,-21],[-5,-21],[-5,23],[20,23]],'#739eaf',16);line([[20,-21],[-5,-21],[-5,23],[20,23]],'#c3e2df',9);line([[18,-21],[-5,-21],[-5,23],[18,23]],'#93eec1',2.4);
+  ctx.restore();
+ }
+ // shell and recessed face
+ fillR(337,cy-40,126,79,25,'#102534');strokeR(337,cy-40,126,79,25,'#5c9b8f',2);
+ const body=grad(340,cy-47,458,cy+42,[[0,'#d6e5e3'],[.28,'#9bbdc2'],[.56,'#567e89'],[1,'#294657']]);
+ fillR(332,cy-51,136,81,25,body);
+ strokeR(332,cy-51,136,81,25,'#8cecc0',2);
+ fillR(340,cy-43,120,63,19,grad(340,cy-43,460,cy+30,[[0,'#17333b'],[.6,'#0b1e25'],[1,'#163d42']]));
+ strokeR(340,cy-43,120,63,19,'#3b726f',1.1);
+ // glow eyes and friendly neutral signal
+ const blink=Math.abs(Math.sin(t*.63+.7))<.07,eh=blink?3:12;
+ for(const x of [371,429]){ctx.save();ctx.shadowColor='#8efecc';ctx.shadowBlur=18;fillR(x-8,cy-15,17,eh,5,'#9df7ca');ctx.restore();}
+ line([[388,cy+5],[400,cy+8],[412,cy+5]],'#8cf0bb',2);
+ fillR(375,cy-63,50,10,5,'#305863');strokeR(375,cy-63,50,10,5,'#79d5b5',1.2);for(let i=0;i<4;i++)fillR(383+i*10,cy-60,5,4,2,'#83eabc');
+ // bracket mark on armor
+ txt('gCrab',400,cy+44,'#a1dabe',11,'center'); 
+}
+function rover(x,y,t,alpha){
+ ctx.save();ctx.globalAlpha=alpha;ctx.translate(x,y);ctx.scale(.9,.9);
+ ellipse(0,26,57,17,'#0005');
+ for(let sx of [-1,1])for(let j=0;j<3;j++){let xx=-30+j*31,yy=sx*18+8;ellipse(xx,yy,14,10,'#0b1520');ellipse(xx,yy,8,6,'#607d8a');ellipse(xx,yy,3,3,'#b6e1d4');}
+ poly([[-52,-5],[12,-33],[59,-10],[-9,21]],grad(-52,-28,60,25,[[0,'#bcd8dc'],[1,'#719ca0']]),'#a9dbcd',1);
+ poly([[-52,-5],[-9,21],[-9,29],[-52,3]],'#395a69','#668a90');
+ poly([[-9,21],[59,-10],[59,-2],[-9,29]],'#527c83','#719fa1');
+ poly([[-22,-9],[9,-23],[36,-8],[5,7]],'#234f5d','#9abdcb');
+ line([[-14,-10],[11,-21],[16,-8]],'#83b8d0',1.3);
+ line([[1,-13],[1,-48],[24,-53]],'#bed8d2',3);ellipse(27,-53,9,5,'#d5e9dc');glowDot(27,-53,3,'#b2f5cf');
+ glowDot(42,-2,2.8,'#9ef2c9');glowDot(35,3,2.8,'#9ef2c9');
+ ctx.restore();
+}
+function spark(x,y,r,a){ctx.save();ctx.globalAlpha=a;ctx.shadowBlur=18;ctx.shadowColor='#c5a9ff';poly([[x,y-r],[x+r*.3,y-r*.28],[x+r,y],[x+r*.28,y+r*.28],[x,y+r],[x-r*.28,y+r*.28],[x-r,y],[x-r*.28,y-r*.28]],'#c9b2ff');ctx.restore();}
+function bg(t){
+ // Quiet stars and field of blue-green light.
+ ctx.fillStyle=radial(400,360,350,[[0,'rgba(76,165,130,.12)'],[.65,'rgba(59,122,146,.045)'],[1,'rgba(0,0,0,0)']]);ctx.fillRect(0,0,w,h);
+ for(let i=0;i<45;i++){const x=((i*73.113+39)%w),y=((i*47.11+85)%h), a=.12+.15*(Math.sin(t*.6+i)+1)/2;glowDot(x,y, i%8===0?1.7:.75,'#9cd3d8',a);}
+ // circuit traces surrounding the platform
+ for(let j=0;j<3;j++){line([[55+j*20,365-j*35],[91+j*20,365-j*35],[135+j*10,404-j*20]],'#71bcca1e',1);line([[745-j*20,475+j*20],[709-j*22,475+j*20],[671-j*20,448+j*13]],'#71bcca23',1);}
+}
+function trace(points,progress,color){
+ ctx.save();ctx.setLineDash([5,8]);ctx.lineDashOffset=-progress*40;line(points,color,1.4);ctx.restore();
+ const u=Math.max(0,Math.min(1,progress))*(points.length-1), i=Math.min(points.length-2,Math.floor(u)),f=u-i;
+ let x=points[i][0]+(points[i+1][0]-points[i][0])*f,y=points[i][1]+(points[i+1][1]-points[i][1])*f;
+ glowDot(x,y,4,'#b5f5d3',.9);
+}
+let raf=0,start=performance.now(),pauseOrigin=0;
+function draw(now){
+ const tm=reduce.matches?8.35:(Math.max(0,now-start)/1000)%12,phase=Math.min(3,Math.floor(tm/3));
+ if(phase!==lastPhase){lastPhase=phase;$('#phase-text').textContent=phaseNames[phase];$('#gate-status').textContent=gateTexts[phase];$('#creation-status').textContent=creationTexts[phase];phases.forEach((el,i)=>{el.className=i===phase?'active':i<phase?'done':'';});}
+ ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,canvas.width,canvas.height);ctx.setTransform(scale,0,0,scale,ox,oy);
+ bg(tm);stage();dome(tm);
+ // animated intake of idea
+ const path=[[115,188],[196,213],[247,268],[286,312],[322,332]];
+ trace(path,(tm%3)/3,'#b6a0e787'); 
+ if(phase===0){const p=tm/3;let x=138+(322-138)*p,y=193+(328-193)*p;spark(x,y,17-4*Math.sin(p*Math.PI),'1');}else spark(286,295,9,.5+.4*Math.sin(tm*3)**2);
+ // gated permission signal to the main engine
+ trace([[624,264],[555,264],[511,298],[482,340]],(tm%3)/3,'#85cda58a');
+ // orbiting glows and small nodes in protected zone 
+ for(let i=0;i<5;i++){
+  let a=(tm*.62+i*1.257),x=400+155*Math.cos(a),y=420+55*Math.sin(a);
+  if(Math.sin(a)<.15)glowDot(x,y,3,'#a7facd',.42);
+ }
+ crab(tm);
+ // workshop rover phases
+ let rvAlpha=phase>=2?Math.min(1,(tm-6)*1.15+.05):.15;
+ const rvX=phase===3?514+Math.min(83,(tm-9)*26):514;
+ rover(rvX,464,tm,rvAlpha);
+ if(phase===2){const q=(tm-6)/3;ctx.save();ctx.setLineDash([5,7]);ellipse(514,464,72,33,'#b7f0cf91',1.5);ctx.restore();line([[450,437+q*49],[575,437+q*49]],'#83eec4aa',1.8);glowDot(514,437+q*49,4,'#9ef0c7');}
+ if(phase===3){trace([[546,486],[592,465],[642,445],[698,438]],(tm-9)/3,'#94e3b679');}
+ // tiny front projection details
+ line([[296,504],[400,545],[506,494]],'#91cfac38',1);txt('[ ALLOWED WORKSPACE ]',400,538,'#8cd9bda0',10,'center');
+ if(!reduce.matches)raf=requestAnimationFrame(draw);
+}
+function begin(){cancelAnimationFrame(raf);resize();start=performance.now();draw(start);}
+window.addEventListener('resize',()=>{resize();if(reduce.matches)draw(performance.now());},{passive:true});reduce.addEventListener?.('change',begin);begin();
+})();
+
+</script>
+</body>
+</html>

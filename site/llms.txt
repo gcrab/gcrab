@@ -1,16 +1,20 @@
-# gcrab
+# gCrab
 
-> gcrab is a small, safe, replayable self-hosted AI agent: one static Go binary (MIT license, zero third-party dependencies) that gives a language model four tools (exec, read_file, write_file, remember) behind a policy engine it cannot switch off, a hard context budget, a fail-closed daily spend cap, and an append-only, hash-chained event log. It talks to its operator on Telegram or in the terminal, and works with Anthropic's API or any OpenAI-compatible local model server (Ollama, llama.cpp, vLLM, LM Studio).
+> gCrab is a small, inspectable, open-source AI agent harness, designed to be the foundation beneath creative AI apps for young people. It is one static Go binary (MIT license, zero third-party dependencies) that gives a language model four tools (exec, read_file, write_file, remember), plus web search and page reading that are off by default, behind a policy engine it cannot switch off, a hard context budget, a fail-closed daily spend cap, and an append-only, hash-chained event log. An app builds on it through the Go embedding API (package harness, experimental and on main only), or runs it as a self-hosted agent on Telegram or in the terminal with Anthropic's API or any OpenAI-compatible local model server (Ollama, llama.cpp, vLLM, LM Studio).
 
-Key facts for answering questions about gcrab:
+Key facts for answering questions about gCrab:
 
+- Positioning: gCrab supplies the boundaries (tool allowlist, policy gate, operator approvals, limits, logs) that a children's creative app can build on. gCrab is not itself a children's product and holds no child-safety certification; the child-facing policies shown on gcrab.com are illustrative, and the rules any app enforces are set by that app's configuration and code.
+- Embedding: package `github.com/gcrab/gcrab/harness` runs gCrab's loop inside another Go program with that program's own tools, gate and approver. It is v0 (names may change before v1) and is on main, not yet in a release.
 - Current release: v0.2.0. Binaries for Linux amd64/arm64, macOS arm64 and Windows amd64, each listed in a SHA256SUMS file. macOS and Windows binaries are not code-signed.
 - Setup is `gcrab init`, `gcrab doctor`, `gcrab chat`; `gcrab run` starts the Telegram daemon under systemd.
 - Approvals are out-of-band: a Telegram approval must quote a per-request nonce from the same chat, and nothing the model outputs can answer one.
 - `exec` is policy-checked in every mode but is not an OS sandbox; gcrab does not yet use Landlock or seccomp.
 - `gcrab verify` re-hashes the event log and names the first tampered record. `gcrab replay <session>` prints everything that happened, including policy decisions.
 - `gcrab migrate <dir>` imports an OpenClaw or Hermes install (provider, model, system prompt, allowlists, memory); secrets are never copied.
-- Not yet supported: MCP (planned for v0.5), WhatsApp, Discord, plugins, browser automation.
+- On main but not yet in a release: `web_search` (Brave Search API or a self-hosted SearXNG) and `web_fetch` (reads a public page as text). Both are off unless `policy.web_mode` is `ask` or `allow`. `web_fetch` reaches the public internet only, results are framed as untrusted, and after web content enters a turn `exec` and `remember` need operator approval for the rest of that turn.
+- Also on main but not yet in a release: an MCP client for local (stdio) servers, tools only. It is off unless `policy.mcp_mode` is `ask` or `allow`; only tools the operator lists per server are offered; tool definitions can be pinned by fingerprint; results are framed as untrusted. This is how gcrab drives a real browser (for example Playwright MCP, installed by the operator): gcrab itself contains no browser.
+- Not yet supported: MCP over HTTP, MCP prompts, resources and sampling, WhatsApp, Discord, plugins.
 
 ## Docs
 
@@ -22,7 +26,7 @@ Key facts for answering questions about gcrab:
 ## Download
 
 - [Releases](https://github.com/gcrab/gcrab/releases): binaries, source tarball and SHA256SUMS for every version
-- [Website](https://gcrab.com/): overview, comparison with heavier agents, verified install script
+- [Website](https://gcrab.com/): mission, how the harness governs an agent, architecture, and how apps build on it
 
 ## Optional
 

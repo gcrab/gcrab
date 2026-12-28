@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="gcrab — the agent that can't slip its leash">
-  <title>gcrab — a small, safe, replayable self-hosted AI agent</title>
-  <rect width="1200" height="630" fill="#0c100e"/>
-  <rect width="1200" height="6" fill="#3ddc84"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="gCrab — Let imagination run wild. Not the agent.">
+  <title>gCrab: open-source AI agent harness for young creators</title>
+  <rect width="1200" height="630" fill="#0a1322"/>
+  <rect width="1200" height="6" fill="#8ef0c6"/>
 
-  <!-- gcrab mark, from site/favicon.svg, scaled 128 -> 132 and placed at (82,74) -->
-  <g transform="translate(82,74) scale(1.03125)">
-    <g fill="none" stroke="#3ddc84" stroke-linecap="round" stroke-linejoin="round">
+  <!-- gcrab mark, from site/favicon.svg, scaled 128 -> 132 and placed at (82,60) -->
+  <g transform="translate(82,60) scale(1.03125)">
+    <g fill="none" stroke="#8ef0c6" stroke-linecap="round" stroke-linejoin="round">
       <path d="M49 30 L36 30 L36 54 L53 67" stroke-width="12"/>
       <path d="M79 30 L92 30 L92 54 L75 67" stroke-width="12"/>
       <g stroke-width="11">
@@ -16,21 +16,20 @@
         <path d="M56 66 L56 52"/><path d="M72 66 L72 52"/>
       </g>
     </g>
-    <rect x="45" y="65" width="38" height="31" rx="14" fill="#3ddc84"/>
-    <circle cx="56" cy="47" r="5.5" fill="#3ddc84"/>
-    <circle cx="72" cy="47" r="5.5" fill="#3ddc84"/>
+    <rect x="45" y="65" width="38" height="31" rx="14" fill="#8ef0c6"/>
+    <circle cx="56" cy="47" r="5.5" fill="#8ef0c6"/>
+    <circle cx="72" cy="47" r="5.5" fill="#8ef0c6"/>
   </g>
 
-  <text x="238" y="178" font-family="DejaVu Sans Condensed, DejaVu Sans, sans-serif" font-size="78" font-weight="bold" fill="#3ddc84" letter-spacing="-1">gcrab</text>
-  <text x="240" y="213" font-family="DejaVu Sans Mono, monospace" font-size="25" fill="#8a978d">v0.2.0 · MIT · one static binary</text>
+  <text x="238" y="150" font-family="Inter, DejaVu Sans, sans-serif" font-size="72" font-weight="800" fill="#fbfdfb" letter-spacing="-2">gCrab<tspan fill="#8ef0c6">.</tspan></text>
+  <text x="240" y="190" font-family="Inter, DejaVu Sans, sans-serif" font-size="22" font-weight="600" fill="#a6b8c9" letter-spacing="2">AI INFRASTRUCTURE FOR YOUNG CREATORS</text>
 
-  <text x="82" y="350" font-family="DejaVu Sans Condensed, DejaVu Sans, sans-serif" font-size="84" font-weight="bold" fill="#e2ebe4" letter-spacing="-1.5">The agent that can&#8217;t</text>
-  <text x="82" y="440" font-family="DejaVu Sans Condensed, DejaVu Sans, sans-serif" font-size="84" font-weight="bold" fill="#e2ebe4" letter-spacing="-1.5">slip its leash.</text>
+  <text x="82" y="345" font-family="Inter, DejaVu Sans, sans-serif" font-size="92" font-weight="800" fill="#fbfdfb" letter-spacing="-4">Let imagination run wild<tspan fill="#8ef0c6">.</tspan></text>
+  <text x="82" y="445" font-family="Inter, DejaVu Sans, sans-serif" font-size="92" font-weight="800" fill="#6f8296" letter-spacing="-4">Not the agent.</text>
 
-  <rect x="82" y="486" width="92" height="3" fill="#28322b"/>
+  <rect x="82" y="492" width="92" height="3" fill="#263e50"/>
 
-  <text x="82" y="520" font-family="DejaVu Sans, sans-serif" font-size="31" fill="#b7c2b9">Self-hosted AI agent. Policy-gated exec, approvals</text>
-  <text x="82" y="561" font-family="DejaVu Sans, sans-serif" font-size="31" fill="#b7c2b9">enforced outside the model, every action replayable.</text>
+  <text x="82" y="548" font-family="Inter, DejaVu Sans, sans-serif" font-size="30" fill="#a6b8c9">An open-source AI agent harness for the apps that help kids create.</text>
 
-  <text x="1118" y="166" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="29" fill="#3ddc84">gcrab.com</text>
+  <text x="1118" y="150" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="26" fill="#8ef0c6">gcrab.com</text>
 </svg>

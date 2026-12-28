@@ -3,20 +3,20 @@
 <link rel="alternate" type="text/plain" href="/llms.txt" title="llms.txt">
 
 <meta property="og:type" content="website">
-<meta property="og:site_name" content="gcrab">
+<meta property="og:site_name" content="gCrab">
 <meta property="og:url" content="https://gcrab.com/">
-<meta property="og:title" content="gcrab: a small, safe, replayable self-hosted AI agent">
-<meta property="og:description" content="One static Go binary with a policy engine it can't switch off, out-of-band approvals, a fail-closed spend cap and an append-only, hash-chained event log. Telegram or terminal; Anthropic or local models. MIT.">
+<meta property="og:title" content="gCrab — Let imagination run wild. Not the agent.">
+<meta property="og:description" content="A small, inspectable open-source agent harness, built to sit under creative AI apps for young people. Policy before action, approvals outside the model, spend limits and a hash-chained event log. MIT.">
 <meta property="og:image" content="https://gcrab.com/og.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="gcrab: the agent that can't slip its leash. Self-hosted AI agent, policy-gated exec, approvals enforced outside the model, every action replayable.">
+<meta property="og:image:alt" content="gCrab: Let imagination run wild. Not the agent. The open-source AI agent harness for young creators' apps.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="gcrab: a small, safe, replayable self-hosted AI agent">
-<meta name="twitter:description" content="One static Go binary with a policy engine it can't switch off, out-of-band approvals, a fail-closed spend cap and an append-only, hash-chained event log. MIT.">
+<meta name="twitter:title" content="gCrab — Let imagination run wild. Not the agent.">
+<meta name="twitter:description" content="A small, inspectable open-source agent harness, built to sit under creative AI apps for young people. Policy before action, approvals outside the model, spend limits and a hash-chained event log. MIT.">
 <meta name="twitter:image" content="https://gcrab.com/og.png">
-<meta name="twitter:image:alt" content="gcrab: the agent that can't slip its leash. Self-hosted AI agent, policy-gated exec, approvals enforced outside the model, every action replayable.">
+<meta name="twitter:image:alt" content="gCrab: Let imagination run wild. Not the agent. The open-source AI agent harness for young creators' apps.">
 
 <script type="application/ld+json">
 {
@@ -25,8 +25,9 @@
     {
       "@type": "SoftwareApplication",
       "@id": "https://gcrab.com/#app",
-      "name": "gcrab",
-      "description": "A small, safe, replayable self-hosted AI agent: one static Go binary with a policy-gated exec tool, out-of-band operator approvals, a hard context budget, a fail-closed daily spend cap and an append-only, hash-chained event log. Talks over Telegram or the terminal; works with Anthropic's API or OpenAI-compatible local model servers.",
+      "name": "gCrab",
+      "alternateName": "gcrab",
+      "description": "A small, inspectable, open-source AI agent harness written in Go, designed as a foundation for children's creative AI apps: a policy-gated exec tool, out-of-band operator approvals, a hard context budget, a fail-closed daily spend cap and an append-only, hash-chained event log. The child-facing policies shown on gcrab.com are illustrative; gCrab is not a certified child-safety product.",
       "url": "https://gcrab.com/",
       "image": "https://gcrab.com/og.png",
       "applicationCategory": "DeveloperApplication",
@@ -34,18 +35,30 @@
       "softwareVersion": "0.2.0",
       "license": "https://opensource.org/licenses/MIT",
       "isAccessibleForFree": true,
-      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+      "audience": {
+        "@type": "Audience",
+        "audienceType": "Developers building creative AI apps for young people"
+      },
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
       "downloadUrl": "https://github.com/gcrab/gcrab/releases/tag/v0.2.0",
-      "sameAs": ["https://github.com/gcrab/gcrab"]
+      "sameAs": [
+        "https://github.com/gcrab/gcrab"
+      ]
     },
     {
       "@type": "SoftwareSourceCode",
       "@id": "https://gcrab.com/#source",
-      "name": "gcrab source code",
+      "name": "gCrab source code",
       "codeRepository": "https://github.com/gcrab/gcrab",
       "programmingLanguage": "Go",
       "license": "https://opensource.org/licenses/MIT",
-      "targetProduct": { "@id": "https://gcrab.com/#app" }
+      "targetProduct": {
+        "@id": "https://gcrab.com/#app"
+      }
     }
   ]
 }
