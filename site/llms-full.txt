@@ -2,7 +2,7 @@
 
 > README.md and SECURITY.md from github.com/gcrab/gcrab main (e21d190), joined for AI assistants. Regenerate on each release.
 >
-> gCrab's current positioning (gcrab.com, Dec 2026): an open-source AI agent harness designed as the foundation beneath creative AI apps for young people. The child-facing policies shown on the website are illustrative; gCrab is not a certified child-safety product. The README below still describes gCrab in its general self-hosted-agent terms.
+> gCrab's current positioning (gcrab.com, Dec 30 2026): an open-source AI agent harness that lets kids make things with AI on rules their parents set, and the engine under Inventling, a kids' computer in development. The child-facing policies shown on the website are illustrative; gCrab is not a certified child-safety product. The README below still describes gCrab in its general self-hosted-agent terms.
 
 <p align="center">
   <img src="assets/logo.svg" alt="gcrab" width="120" height="120">

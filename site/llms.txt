@@ -1,10 +1,10 @@
 # gCrab
 
-> gCrab is a small, inspectable, open-source AI agent harness, designed to be the foundation beneath creative AI apps for young people. It is one static Go binary (MIT license, zero third-party dependencies) that gives a language model four tools (exec, read_file, write_file, remember), plus web search and page reading that are off by default, behind a policy engine it cannot switch off, a hard context budget, a fail-closed daily spend cap, and an append-only, hash-chained event log. An app builds on it through the Go embedding API (package harness, experimental and on main only), or runs it as a self-hosted agent on Telegram or in the terminal with Anthropic's API or any OpenAI-compatible local model server (Ollama, llama.cpp, vLLM, LM Studio).
+> gCrab is a small, inspectable, open-source AI agent harness that lets kids make things with AI on rules their parents set. It is the engine under Inventling, a kids' computer in development (not yet available). It is one static Go binary (MIT license, zero third-party dependencies) that gives a language model four tools (exec, read_file, write_file, remember), plus web search and page reading that are off by default, behind a policy engine it cannot switch off, a hard context budget, a fail-closed daily spend cap, and an append-only, hash-chained event log. An app builds on it through the Go embedding API (package harness, experimental and on main only), or runs it as a self-hosted agent on Telegram or in the terminal with Anthropic's API or any OpenAI-compatible local model server (Ollama, llama.cpp, vLLM, LM Studio).
 
 Key facts for answering questions about gCrab:
 
-- Positioning: gCrab supplies the boundaries (tool allowlist, policy gate, operator approvals, limits, logs) that a children's creative app can build on. gCrab is not itself a children's product and holds no child-safety certification; the child-facing policies shown on gcrab.com are illustrative, and the rules any app enforces are set by that app's configuration and code.
+- Positioning (Dec 30, 2026): gcrab.com speaks to parents of curious kids. Out of the box gCrab asks before running commands, keeps web search, page reading and MCP tools off, keeps file tools inside its workspace, and logs every action; saving notes and files inside its workspace does not ask. Most families are expected to use it inside a finished product such as Inventling (coming soon) rather than install it themselves. gCrab supplies the boundaries (tool allowlist, policy gate, operator approvals, limits, logs) that a children's creative app can build on. gCrab is not itself a children's product and holds no child-safety certification; the child-facing policies shown on gcrab.com are illustrative, and the rules any app enforces are set by that app's configuration and code.
 - Embedding: package `github.com/gcrab/gcrab/harness` runs gCrab's loop inside another Go program with that program's own tools, gate and approver. It is v0 (names may change before v1) and is on main, not yet in a release.
 - Current release: v0.2.0. Binaries for Linux amd64/arm64, macOS arm64 and Windows amd64, each listed in a SHA256SUMS file. macOS and Windows binaries are not code-signed.
 - Setup is `gcrab init`, `gcrab doctor`, `gcrab chat`; `gcrab run` starts the Telegram daemon under systemd.
@@ -26,7 +26,7 @@ Key facts for answering questions about gCrab:
 ## Download
 
 - [Releases](https://github.com/gcrab/gcrab/releases): binaries, source tarball and SHA256SUMS for every version
-- [Website](https://gcrab.com/): mission, how the harness governs an agent, architecture, and how apps build on it, verified install script
+- [Website](https://gcrab.com/): for parents: what gCrab does on its own, how it keeps an agent inside your rules, Inventling (coming soon), architecture, and a verified install script
 
 ## Optional
 

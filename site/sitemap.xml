@@ -6,7 +6,7 @@
   Listing them here would make the sitemap invalid, not more discoverable.
 
   lastmod dates are real:
-    /  2026-12-28  the young-creators home page (site/index.html)
+    /  2026-12-30  the parent-facing home page (site/index.html)
 
   /security.html is deliberately absent. The page is staged in this folder but
   not deployed, so it returns 404, and a 404 inside a sitemap is a quality
@@ -16,6 +16,6 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
     <loc>https://gcrab.com/</loc>
-    <lastmod>2026-12-28</lastmod>
+    <lastmod>2026-12-30</lastmod>
   </url>
 </urlset>

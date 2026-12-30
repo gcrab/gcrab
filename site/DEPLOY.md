@@ -16,11 +16,12 @@ note on the host that serves the site.
 | `sitemap.xml` | `/sitemap.xml` | yes |
 | `llms.txt` | `/llms.txt` | yes |
 | `llms-full.txt` | `/llms-full.txt` | yes |
-| `favicon.svg` | `/favicon.svg` | yes |
+| `favicon.svg` | `/favicon.svg` | yes | (no longer linked from index.html)
+| `favicon-16.png`, `favicon-32.png`, `favicon-48.png` | `/favicon-16.png` etc. | from 30 Dec 2026: text mascot `°g°` (16 px) and `(°g°)` (32, 48 px) on navy |
 | `og.png` | `/og.png` | yes |
 | `og.svg` | not served — the source `og.png` is rendered from | — |
 | `head-snippet.html` | already inside `index.html`; kept as the reference copy | yes (old text) |
-| `index.html` | `/` — the young-creators home page | **no — prepared 28 Dec 2026** |
+| `index.html` | `/` — the parent-facing home page with the `(V)_(°g°)_(V)` mascot | 30 Dec 2026 |
 | `security.html` | `/security.html` | **no — draft** |
 
 Requirements the web server has to meet, however it is configured: the `.txt`
