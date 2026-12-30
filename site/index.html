@@ -293,15 +293,27 @@ function dome(t){
  const a=t*.62;for(let i=0;i<3;i++){let ang=a+2.094*i;glowDot(400+223*Math.cos(ang),419+87*Math.sin(ang),3,'#9cf5ca',.8);}
 }
 function crab(t){
- const bob=Math.sin(t*2.4)*4,cy=352+bob;
- ellipse(401,425,91,24,'#0007');
- const L1='(V)_(\u00b0g\u00b0)_(V)',L2='   /|   |\\';
- ctx.save();ctx.font='700 36px "DejaVu Sans Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace';ctx.textBaseline='alphabetic';ctx.textAlign='left';
- const w=ctx.measureText(L1).width,x0=400-w/2;
- ctx.shadowColor='#34d399';ctx.shadowBlur=16;ctx.fillStyle='#34d399';
- ctx.fillText(L1,x0,cy+4);ctx.fillText(L2,x0,cy+4+38);
+ const tt=t%12,phase=Math.min(3,Math.floor(tt/3)),bob=Math.sin(t*2.4)*3,cy=372+bob;
+ ellipse(401,428,91,24,'#0007');
+ // eyes follow the illustrative demo: ready (with a blink), working, working, success
+ let L='\u00b0',R='\u00b0';
+ if(phase===0&&tt>2.55&&tt<2.7){L='_';R='_';}
+ else if(phase===1||phase===2){L='>';R='<';}
+ else if(phase===3){L='^';R='^';}
+ ctx.save();
+ ctx.font='700 34px "DejaVu Sans Mono", ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace';
+ ctx.textBaseline='alphabetic';ctx.textAlign='center';
+ const cw=ctx.measureText('0').width,x0=400-6.5*cw;
+ const put=(ch,col,y)=>ctx.fillText(ch,x0+(col+.5)*cw,y);
+ ctx.shadowColor='#34d399';ctx.shadowBlur=14;ctx.fillStyle='#34d399';
+ const wave=phase===3?9:4,lc=Math.sin(t*3.2)*wave,rc=Math.sin(t*3.2+Math.PI)*wave;
+ '(V)'.split('').forEach((c,i)=>put(c,i,cy+lc));
+ '(V)'.split('').forEach((c,i)=>put(c,10+i,cy+rc));
+ put('_',3,cy);put('_',9,cy);
+ put('(',4,cy);put(L,5,cy);put('g',6,cy);put(R,7,cy);put(')',8,cy);
+ const ly=cy+36;put('/',3,ly);put('|',4,ly);put('|',8,ly);put('\\',9,ly);
  ctx.restore();
- txt('gCrab',400,cy+70,'#a7f3d0',12,'center');
+ txt('gCrab',400,cy+66,'#a7f3d0',12,'center');
 }
 function rover(x,y,t,alpha){
  ctx.save();ctx.globalAlpha=alpha;ctx.translate(x,y);ctx.scale(.9,.9);
