@@ -16,10 +16,12 @@ note on the host that serves the site.
 | `sitemap.xml` | `/sitemap.xml` | yes |
 | `llms.txt` | `/llms.txt` | yes |
 | `llms-full.txt` | `/llms-full.txt` | yes |
-| `favicon.svg` | `/favicon.svg` | yes |
+| `favicon.svg` | `/favicon.svg` | yes | (no longer linked from index.html)
+| `favicon-16.png`, `favicon-32.png`, `favicon-48.png` | `/favicon-16.png` etc. | from 30 Dec 2026: text mascot `°g°` (16 px) and `(°g°)` (32, 48 px) on navy |
 | `og.png` | `/og.png` | yes |
 | `og.svg` | not served — the source `og.png` is rendered from | — |
-| `head-snippet.html` | pasted into the home page `<head>` | yes |
+| `head-snippet.html` | already inside `index.html`; kept as the reference copy | yes (old text) |
+| `index.html` | `/` — the parent-facing home page with the `(V)_(°g°)_(V)` mascot | 30 Dec 2026 |
 | `security.html` | `/security.html` | **no — draft** |
 
 Requirements the web server has to meet, however it is configured: the `.txt`
@@ -130,3 +132,33 @@ Update `softwareVersion` and `downloadUrl` in the JSON-LD, the "Current
 release" line in `llms.txt` (here and at the repo root), and the sitemap
 `lastmod`; regenerate `llms-full.txt` from `README.md` and `SECURITY.md`. If
 the version is shown on the card, re-render `og.png` from `og.svg` too.
+
+## The young-creators home page (`index.html`) — prepared, not live
+
+Prepared 28 Dec 2026 on a local branch, not pushed: the positioning would be
+public on GitHub before the site. Clay chose "kids first" as gCrab's main
+positioning on 28 Dec 2026; going live still waits on his yes.
+
+`index.html` is the redesign Clay sent (self-contained: inline CSS, inline
+script, a canvas animation, no outside requests) with four wording fixes where
+the page claimed more than the code does, and this folder's search head pasted
+under its `<title>`:
+
+- "Tamper-evident history" -> "Hash-chained history" (SECURITY.md: not
+  tamper-evident against an attacker with filesystem access).
+- "≤ 8K" -> "8K", and the card says 8K tokens is the default budget
+  (`agent.context_budget_tokens`, minimum 1,000, no maximum).
+- The runtime note adds that the embedding API (`harness`) is experimental and
+  not in a release; v0.2.0 (Sep 10) predates it.
+- "Makerling" -> "Maker apps": Makerling is only a possible future name for
+  Inventling, not a product.
+
+Shipping it replaces `/` and, in the same change, `/llms.txt`,
+`/llms-full.txt`, `/sitemap.xml` and `/og.png` from this folder. `og.png` is
+rendered from `og.svg` (Inter, page palette); re-scrape link previews after.
+
+It also carries an install section (`#install`, added 28 Dec 2026 at Clay's
+"Add install first"): the same `install.sh` command, the three setup commands
+and the `/dl/` download links as the old page, so the README's
+`https://gcrab.com/#install` link still lands on install steps. The old
+comparison table is not carried over.
