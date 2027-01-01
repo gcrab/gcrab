@@ -9,6 +9,7 @@ package kernel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -244,6 +245,12 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		}
 
 		resp, err := k.prov.Chat(callCtx, compiled.System, fitted, defs, maxOut)
+		var ee *provider.EarlierError
+		if errors.As(err, &ee) {
+			k.recordEarlier(session, ee.Earlier, report)
+		} else if err == nil {
+			k.recordEarlier(session, resp.Earlier, report)
+		}
 		if err != nil {
 			_ = elog.Append(eventlog.Error, err.Error(), nil)
 			// Close the turn in the log with an assistant marker. Without this
@@ -489,4 +496,24 @@ func blocksTools(stop string) bool {
 		return true
 	}
 	return false
+}
+
+// recordEarlier charges attempts a call stepped up from (a refused reply on a
+// cheaper model): they were billed even though their reply was not used.
+func (k *Kernel) recordEarlier(session string, earlier []provider.CallUsage, r *TurnReport) {
+	for _, e := range earlier {
+		u := budget.Usage{Model: e.Model, Input: e.Input, Output: e.Output, CacheRead: e.CacheRead, CacheWrite: e.CacheWrite}
+		if k.ledger != nil {
+			k.ledger.RecordUsage(session, u)
+			r.USD += k.ledger.CostOf(u)
+		}
+		r.Calls++
+		r.Input += e.Input
+		r.Output += e.Output
+		r.CacheRead += e.CacheRead
+		r.CacheWrite += e.CacheWrite
+		if e.Model != "" && (len(r.Models) == 0 || r.Models[len(r.Models)-1] != e.Model) {
+			r.Models = append(r.Models, e.Model)
+		}
+	}
 }

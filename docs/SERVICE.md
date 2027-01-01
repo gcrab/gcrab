@@ -30,10 +30,38 @@ Add a `service` block to `config.json`:
 - `listen`: `unix:/path.sock`, or a loopback address such as `127.0.0.1:8787`. Anything else is refused. TCP needs `token_file` (every local process can reach a loopback port); each request then sends `Authorization: Bearer <token>`.
 - `socket_mode`: permission bits for the socket (decimal in JSON; 432 is 0660).
 - `routes`: named model settings. A request picks one with `route`. `fallbacks` are tried in order, once each, when the upstream call fails after its retries (overloaded, 5xx, 429, network).
+- `value_routing`: see below. A request then sends `"difficulty"` instead of `"route"`.
 - `allow_models`: models a request may name directly with `model`. Route models and the configured model are always allowed.
 - `tool_callbacks`: the complete list of places a request may ask gcrab to send tool calls: `unix:/abs/path.sock` or `http://127.0.0.1:port/path` (or `[::1]`). Redirects are never followed.
 - `retain_hours`: every 10 minutes, sessions whose log was last written longer ago are deleted (log and memory). 0 keeps them until deleted.
 - The daily and session caps are `limits` as for every gcrab mode. Context budget and output limits come from `agent`.
+
+## Value routing by difficulty
+
+```json
+"value_routing": {
+  "thresholds": {"easy": 0.60, "medium": 0.75, "hard": 0.90},
+  "models": [
+    {"model": "claude-haiku-5-5",  "score": 61, "effort": "low"},
+    {"model": "claude-sonnet-5-6", "score": 82},
+    {"model": "claude-opus-5-6",   "score": 90},
+    {"model": "claude-fable-5-2",  "score": 100}
+  ],
+  "scores_file": "",
+  "max_step_ups": 2
+}
+```
+
+For a request with `"difficulty": "medium"`, gcrab takes the best score among the models, keeps the models scoring at least 75% of it, and picks the cheapest of those (prices from gcrab's table, or `input_usd_per_mtok` / `output_usd_per_mtok` on the entry; ranked by three parts input to one part output, since a tool loop mostly resends context). If that call fails upstream, is refused, or fails its JSON schema, it steps up to the next higher-scoring models, next-best first, up to `max_step_ups`. Every attempt is billed and counted in the reply's `usage` and in the ledger.
+
+Scores are on any scale (a leaderboard score works). `scores_file` holds `{"models": [...]}` in the same shape and replaces `models`; it is re-read when it changes, so a job can refresh scores without a restart, and a file that stops parsing keeps the last good list. The caller decides the label; gcrab only maps labels to models.
+
+## Where data stays
+
+- The event log (`data_dir/sessions/*.jsonl`) and memory are files on the machine running gcrab. gcrab sends nothing anywhere except the model call itself and the tool callback you configured.
+- Pictures go to the model only; the log keeps their count, types and SHA-256 digests.
+- The log does hold the words of each turn. Keep it no longer than the calling program keeps its own: set `retain_hours`, call `POST /v1/prune` with the caller's own age, and `DELETE /v1/sessions/{id}` when the caller deletes a person.
+- For a spend backstop, set `limits.daily_usd` just above the calling program's own daily budget, and send `max_usd` per request from what the caller has left.
 
 ## Endpoints
 
@@ -48,6 +76,7 @@ All bodies are JSON, and unknown fields are refused (a misspelt limit is an erro
   "images": [{"media_type": "image/png", "data": "<base64>"}],
   "system": "optional: replaces the configured system prompt for this turn",
   "route": "hard",
+  "difficulty": "",
   "model": "", "effort": "", "thinking": "",
   "json_schema": null,
   "no_cache": false,

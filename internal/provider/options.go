@@ -38,6 +38,20 @@ type CallOptions struct {
 	// Retries overrides the number of attempts for transient errors
 	// (default 4). 1 means no retry.
 	Retries int
+	// StepUp also moves to the next of Fallbacks when a reply is refused
+	// (stop reason "refusal") or fails its JSON schema
+	// ("schema_enforcement_failed"), not only on an upstream failure.
+	StepUp bool
+}
+
+// CallUsage is what one attempt used, for an attempt whose reply was not
+// the one returned (a refusal the call stepped up from).
+type CallUsage struct {
+	Model      string
+	Input      int
+	Output     int
+	CacheRead  int
+	CacheWrite int
 }
 
 type callOptsKey struct{}
@@ -57,3 +71,13 @@ func CallOptionsFrom(ctx context.Context) CallOptions {
 // content array, thinking blocks included) that must be sent back unchanged
 // in the same tool loop. It is never logged or shown.
 type opaque = json.RawMessage
+
+// EarlierError is a failed call that had stepped up from earlier attempts.
+// Their usage was billed, so it travels with the error.
+type EarlierError struct {
+	Err     error
+	Earlier []CallUsage
+}
+
+func (e *EarlierError) Error() string { return e.Err.Error() }
+func (e *EarlierError) Unwrap() error { return e.Err }

@@ -51,12 +51,14 @@ func (r Route) validate() error {
 
 // TurnOptions adjust one turn or call. Every field is optional.
 type TurnOptions struct {
-	// Route picks a named Route. Model, Effort and Thinking, when set,
-	// override the route's.
-	Route    string
-	Model    string
-	Effort   string
-	Thinking string
+	// Route picks a named Route. Difficulty instead has ValueRouting pick
+	// the model (one or the other, not both). Model, Effort and Thinking,
+	// when set, override what either picked.
+	Route      string
+	Difficulty string
+	Model      string
+	Effort     string
+	Thinking   string
 	// JSONSchema constrains the reply to JSON matching the schema.
 	JSONSchema map[string]any
 	// Images go with the user's message. They reach the provider only; the
@@ -83,6 +85,11 @@ type TurnOptions struct {
 	MaxTokens int
 }
 
+// ErrBadOptions wraps every error about a turn's options (an unknown route
+// or difficulty, a bad effort, a negative limit), so a caller can tell its
+// own mistake from an upstream failure.
+var ErrBadOptions = errors.New("harness: bad turn options")
+
 // Reply is a turn's answer and what it used.
 type Reply struct {
 	Text  string
@@ -91,12 +98,33 @@ type Reply struct {
 
 // resolve turns TurnOptions into the kernel's per-turn options.
 func (a *Agent) resolve(o TurnOptions) (kernel.TurnOptions, error) {
+	kt, err := a.resolveOpts(o)
+	if err != nil {
+		return kt, fmt.Errorf("%w: %w", ErrBadOptions, err)
+	}
+	return kt, nil
+}
+
+func (a *Agent) resolveOpts(o TurnOptions) (kernel.TurnOptions, error) {
 	var r Route
-	if o.Route != "" {
+	stepUp := false
+	switch {
+	case o.Route != "" && o.Difficulty != "":
+		return kernel.TurnOptions{}, errors.New("harness: give a route or a difficulty, not both")
+	case o.Route != "":
 		var ok bool
 		if r, ok = a.routes[o.Route]; !ok {
 			return kernel.TurnOptions{}, fmt.Errorf("harness: no route named %q", o.Route)
 		}
+	case o.Difficulty != "":
+		if a.value == nil {
+			return kernel.TurnOptions{}, errors.New("harness: difficulty given but no value routing is configured")
+		}
+		var err error
+		if r, err = a.value.Pick(o.Difficulty); err != nil {
+			return kernel.TurnOptions{}, fmt.Errorf("harness: %w", err)
+		}
+		stepUp = true
 	}
 	if o.Model != "" {
 		r.Model = o.Model
@@ -134,6 +162,7 @@ func (a *Agent) resolve(o TurnOptions) (kernel.TurnOptions, error) {
 		Call: provider.CallOptions{
 			Model: r.Model, Fallbacks: r.Fallbacks, Effort: r.Effort, Thinking: r.Thinking,
 			JSONSchema: o.JSONSchema, NoCache: o.NoCache, OnText: o.OnText,
+			StepUp: stepUp,
 		},
 		Images:          o.Images,
 		MaxOutputTokens: maxOut,
@@ -239,6 +268,12 @@ func (a *Agent) Complete(ctx context.Context, session, system string, msgs []Mes
 		}
 
 		resp, err := a.prov.Chat(provider.WithCallOptions(ctx, kt.Call), system, sent, nil, maxOut)
+		var ee *provider.EarlierError
+		if errors.As(err, &ee) {
+			a.chargeEarlier(session, ee.Earlier, &rep)
+		} else if err == nil {
+			a.chargeEarlier(session, resp.Earlier, &rep)
+		}
 		if err != nil {
 			_ = elog.Append(eventlog.Error, err.Error(), nil)
 			return err
@@ -254,12 +289,16 @@ func (a *Agent) Complete(ctx context.Context, session, system string, msgs []Mes
 		}
 		if a.ledger != nil {
 			a.ledger.RecordUsage(session, u)
-			rep.USD = a.ledger.CostOf(u)
+			rep.USD += a.ledger.CostOf(u)
 		}
-		rep.Calls, rep.Input, rep.Output = 1, u.Input, u.Output
-		rep.CacheRead, rep.CacheWrite, rep.StopReason = u.CacheRead, u.CacheWrite, resp.StopReason
+		rep.Calls++
+		rep.Input += u.Input
+		rep.Output += u.Output
+		rep.CacheRead += u.CacheRead
+		rep.CacheWrite += u.CacheWrite
+		rep.StopReason = resp.StopReason
 		if model != "" {
-			rep.Models = []string{model}
+			rep.Models = append(rep.Models, model)
 		}
 		rep.Stopped = ""
 		if err := elog.Append(eventlog.ProviderResponse, resp.Text, map[string]any{
@@ -332,4 +371,23 @@ func (a *Agent) Spend() (tokens int, usd float64, priced bool, lim Limits) {
 		return 0, 0, false, Limits{}
 	}
 	return a.ledger.Status()
+}
+
+// chargeEarlier records attempts a call stepped up from: they were billed.
+func (a *Agent) chargeEarlier(session string, earlier []provider.CallUsage, rep *kernel.TurnReport) {
+	for _, e := range earlier {
+		u := budget.Usage{Model: e.Model, Input: e.Input, Output: e.Output, CacheRead: e.CacheRead, CacheWrite: e.CacheWrite}
+		if a.ledger != nil {
+			a.ledger.RecordUsage(session, u)
+			rep.USD += a.ledger.CostOf(u)
+		}
+		rep.Calls++
+		rep.Input += e.Input
+		rep.Output += e.Output
+		rep.CacheRead += e.CacheRead
+		rep.CacheWrite += e.CacheWrite
+		if e.Model != "" {
+			rep.Models = append(rep.Models, e.Model)
+		}
+	}
 }

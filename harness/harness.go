@@ -134,6 +134,9 @@ type Options struct {
 	// Routes name model settings a caller picks per turn with
 	// TurnOptions.Route (for example "easy", "hard"). Optional.
 	Routes map[string]Route
+	// ValueRouting picks a model per turn from TurnOptions.Difficulty.
+	// Optional.
+	ValueRouting *ValueRouting
 }
 
 // Agent runs gcrab's loop for an embedding program. Safe for concurrent use;
@@ -154,6 +157,7 @@ type Agent struct {
 	gate      Gate
 	memMax    int
 	memMode   string
+	value     *ValueRouting
 }
 
 // New builds an Agent. It fails on a missing DataDir or Provider, and on a
@@ -217,7 +221,13 @@ func New(opts Options) (*Agent, error) {
 			return nil, fmt.Errorf("harness: route %q: %w", name, err)
 		}
 	}
+	if opts.ValueRouting != nil {
+		if err := opts.ValueRouting.validate(); err != nil {
+			return nil, fmt.Errorf("harness: %w", err)
+		}
+	}
 	return &Agent{
+		value:     opts.ValueRouting,
 		k:         kernel.New(cfg, opts.Provider, set, mem, ledger),
 		approver:  opts.Approver,
 		dataDir:   opts.DataDir,

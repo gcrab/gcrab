@@ -359,3 +359,7 @@ func (l *Ledger) ForgetSession(session string) {
 	defer l.mu.Unlock()
 	delete(l.session, session)
 }
+
+// PriceFor returns gcrab's built-in USD-per-million-token rates for a model,
+// and whether the model is known.
+func PriceFor(model string) (inMTok, outMTok float64, known bool) { return priceFor(model) }

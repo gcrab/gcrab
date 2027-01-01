@@ -151,6 +151,10 @@ type Response struct {
 	Model string
 	// Raw is the provider's own content for this reply; see Message.Raw.
 	Raw opaque
+	// Earlier lists what earlier attempts of this call used when it stepped
+	// up to another model after a refusal (CallOptions.StepUp). They were
+	// billed, so they must be recorded too.
+	Earlier []CallUsage
 }
 
 // Provider is the minimal LLM contract gcrab needs.

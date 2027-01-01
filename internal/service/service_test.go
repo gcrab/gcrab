@@ -266,3 +266,25 @@ func TestListenRules(t *testing.T) {
 		t.Error("a regular file was replaced by the socket")
 	}
 }
+
+func TestDifficultyRequest(t *testing.T) {
+	f := &fake{}
+	sc := config.ServiceConfig{ValueRouting: &config.ValueRoutingConfig{Models: []config.ValueModelConfig{
+		{Model: "claude-haiku-5-5", Score: 60}, {Model: "claude-sonnet-5-6", Score: 100},
+	}}}
+	a, err := harness.New(harness.Options{DataDir: t.TempDir(), Provider: f, MemoryMode: "deny", NoLimits: true, ValueRouting: Value(sc)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(a, sc, "claude-sonnet-5-6", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := post(t, s.Handler(), "/v1/turn", `{"session":"s","text":"hi","difficulty":"easy"}`)
+	if w.Code != 200 || f.opts.Model != "claude-haiku-5-5" || !f.opts.StepUp || f.opts.Fallbacks[0] != "claude-sonnet-5-6" {
+		t.Fatalf("%d %s opts=%+v", w.Code, w.Body, f.opts)
+	}
+	if w := post(t, s.Handler(), "/v1/turn", `{"session":"s","text":"hi","difficulty":"brutal"}`); w.Code != 400 {
+		t.Fatalf("unknown difficulty got %d", w.Code)
+	}
+}

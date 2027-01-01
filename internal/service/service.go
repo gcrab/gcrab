@@ -80,6 +80,14 @@ func New(agent *harness.Agent, cfg config.ServiceConfig, model, version string) 
 	}
 	for _, r := range cfg.Routes {
 		s.allowed[r.Model] = true
+		for _, f := range r.Fallbacks {
+			s.allowed[f] = true
+		}
+	}
+	if cfg.ValueRouting != nil {
+		for _, m := range cfg.ValueRouting.Models {
+			s.allowed[m.Model] = true
+		}
 	}
 	if cfg.DefaultRoute != "" {
 		if _, ok := cfg.Routes[cfg.DefaultRoute]; !ok {
@@ -105,6 +113,21 @@ func New(agent *harness.Agent, cfg config.ServiceConfig, model, version string) 
 	}
 	s.client = callbackClient
 	return s, nil
+}
+
+// Value converts the config's value routing for harness.Options (nil when
+// not configured).
+func Value(cfg config.ServiceConfig) *harness.ValueRouting {
+	vc := cfg.ValueRouting
+	if vc == nil {
+		return nil
+	}
+	v := &harness.ValueRouting{Thresholds: vc.Thresholds, ScoresFile: vc.ScoresFile, MaxStepUps: vc.MaxStepUps}
+	for _, m := range vc.Models {
+		v.Models = append(v.Models, harness.ValueModel{Model: m.Model, Score: m.Score, Effort: m.Effort,
+			InputUSDPerMTok: m.InputUSDPerMTok, OutputUSDPerMTok: m.OutputUSDPerMTok})
+	}
+	return v
 }
 
 // Routes converts the config's routes for harness.Options.
@@ -244,6 +267,7 @@ type common struct {
 	Session    string         `json:"session"`
 	System     string         `json:"system"`
 	Route      string         `json:"route"`
+	Difficulty string         `json:"difficulty"`
 	Model      string         `json:"model"`
 	Effort     string         `json:"effort"`
 	Thinking   string         `json:"thinking"`
@@ -338,11 +362,11 @@ func (s *Server) options(c common) (harness.TurnOptions, error) {
 		return harness.TurnOptions{}, fmt.Errorf("model %q is not in allow_models or any route", c.Model)
 	}
 	route := c.Route
-	if route == "" && c.Model == "" {
+	if route == "" && c.Model == "" && c.Difficulty == "" {
 		route = s.cfg.DefaultRoute
 	}
 	return harness.TurnOptions{
-		Route: route, Model: c.Model, Effort: c.Effort, Thinking: c.Thinking,
+		Route: route, Difficulty: c.Difficulty, Model: c.Model, Effort: c.Effort, Thinking: c.Thinking,
 		JSONSchema: c.JSONSchema, NoCache: c.NoCache, System: c.System,
 		MaxOutputTokens: c.MaxOutputTokens, MaxToolTurns: c.MaxToolTurns,
 		MaxUSD: c.MaxUSD, MaxTokens: c.MaxTokens,
@@ -459,7 +483,11 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request, stream bool, o *har
 	if !stream {
 		rep, err := call(r.Context())
 		if err != nil {
-			writeErr(w, http.StatusBadGateway, err.Error())
+			code := http.StatusBadGateway
+			if errors.Is(err, harness.ErrBadOptions) {
+				code = http.StatusBadRequest
+			}
+			writeErr(w, code, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, replyOut{Text: rep.Text, Usage: toUsage(rep.Usage)})

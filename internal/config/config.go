@@ -97,8 +97,13 @@ type ServiceConfig struct {
 	TokenFile string `json:"token_file"`
 	// Routes name model settings a caller picks per request.
 	Routes map[string]RouteConfig `json:"routes"`
-	// DefaultRoute is used when a request names neither a route nor a model.
+	// DefaultRoute is used when a request names neither a route, a
+	// difficulty nor a model.
 	DefaultRoute string `json:"default_route"`
+	// ValueRouting picks a model from a request's "difficulty" label: the
+	// cheapest candidate scoring at least the label's share of the best,
+	// stepping up to higher-scoring models when a call fails or is refused.
+	ValueRouting *ValueRoutingConfig `json:"value_routing,omitempty"`
 	// AllowModels are the models a request may name directly. Route models
 	// are always allowed. Empty: only routes and the configured model.
 	AllowModels []string `json:"allow_models"`
@@ -115,6 +120,23 @@ type ServiceConfig struct {
 	MaxConcurrent int `json:"max_concurrent"`
 	// MaxRequestBytes bounds one request body (default 32 MiB, for pictures).
 	MaxRequestBytes int64 `json:"max_request_bytes"`
+}
+
+// ValueRoutingConfig: see harness.ValueRouting.
+type ValueRoutingConfig struct {
+	Thresholds map[string]float64 `json:"thresholds"`
+	Models     []ValueModelConfig `json:"models"`
+	ScoresFile string             `json:"scores_file,omitempty"`
+	MaxStepUps int                `json:"max_step_ups,omitempty"`
+}
+
+// ValueModelConfig is one candidate model and its quality score.
+type ValueModelConfig struct {
+	Model            string  `json:"model"`
+	Score            float64 `json:"score"`
+	Effort           string  `json:"effort,omitempty"`
+	InputUSDPerMTok  float64 `json:"input_usd_per_mtok,omitempty"`
+	OutputUSDPerMTok float64 `json:"output_usd_per_mtok,omitempty"`
 }
 
 // RouteConfig is one named set of model settings.

@@ -75,5 +75,6 @@ func serveAgent(cfg config.Config) (*harness.Agent, error) {
 		MemoryMode:          "deny",
 		Limits:              lim,
 		Routes:              service.Routes(cfg.Service),
+		ValueRouting:        service.Value(cfg.Service),
 	})
 }

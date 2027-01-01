@@ -261,16 +261,28 @@ func (a *Anthropic) Chat(ctx context.Context, system string, msgs []Message, too
 	}
 	models := append([]string{model}, o.Fallbacks...)
 	var lastErr error
+	var earlier []CallUsage
 	for i, m := range models {
 		resp, err := a.chatModel(ctx, m, system, msgs, tools, maxOutputTokens, o)
 		if err == nil {
-			return resp, nil
+			stepUp := o.StepUp && i < len(models)-1 &&
+				(resp.StopReason == "refusal" || resp.StopReason == "schema_enforcement_failed")
+			if !stepUp {
+				resp.Earlier = earlier
+				return resp, nil
+			}
+			earlier = append(earlier, CallUsage{Model: resp.Model, Input: resp.InputTokens, Output: resp.OutputTokens,
+				CacheRead: resp.CacheReadTokens, CacheWrite: resp.CacheWriteTokens})
+			continue
 		}
 		lastErr = err
 		var ae *apiError
 		if !errors.As(err, &ae) || !ae.transient() || ctx.Err() != nil || i == len(models)-1 {
 			break
 		}
+	}
+	if len(earlier) > 0 {
+		return nil, &EarlierError{Err: lastErr, Earlier: earlier}
 	}
 	return nil, lastErr
 }

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -245,5 +246,45 @@ func TestAnthropicStreamCutOff(t *testing.T) {
 	ctx := WithCallOptions(context.Background(), CallOptions{OnText: func(string) {}})
 	if _, err := a.Chat(ctx, "", []Message{{Role: "user", Text: "x"}}, nil, 10); err == nil {
 		t.Fatal("a stream with no message_stop was accepted")
+	}
+}
+
+func TestAnthropicStepUpOnRefusal(t *testing.T) {
+	f := &fakeAPI{reply: func(_ int, body map[string]any, w http.ResponseWriter) {
+		if body["model"] == "cheap" {
+			fmt.Fprint(w, `{"model":"cheap","content":[],"stop_reason":"refusal","usage":{"input_tokens":100,"output_tokens":1}}`)
+			return
+		}
+		okText(w, body["model"].(string), "ok")
+	}}
+	a := f.start(t)
+	ctx := WithCallOptions(context.Background(), CallOptions{Model: "cheap", Fallbacks: []string{"better"}, StepUp: true})
+	resp, err := a.Chat(ctx, "", []Message{{Role: "user", Text: "x"}}, nil, 10)
+	if err != nil || resp.Model != "better" || len(resp.Earlier) != 1 || resp.Earlier[0].Input != 100 {
+		t.Fatalf("resp=%+v err=%v", resp, err)
+	}
+	// Without StepUp a refusal is the answer.
+	ctx = WithCallOptions(context.Background(), CallOptions{Model: "cheap", Fallbacks: []string{"better"}})
+	resp, err = a.Chat(ctx, "", []Message{{Role: "user", Text: "x"}}, nil, 10)
+	if err != nil || resp.StopReason != "refusal" {
+		t.Fatalf("resp=%+v err=%v", resp, err)
+	}
+}
+
+func TestAnthropicEarlierUsageKeptOnFailure(t *testing.T) {
+	f := &fakeAPI{reply: func(_ int, body map[string]any, w http.ResponseWriter) {
+		if body["model"] == "cheap" {
+			fmt.Fprint(w, `{"model":"cheap","content":[],"stop_reason":"refusal","usage":{"input_tokens":100,"output_tokens":1}}`)
+			return
+		}
+		w.WriteHeader(529)
+		fmt.Fprint(w, `{"error":{"type":"overloaded_error","message":"busy"}}`)
+	}}
+	a := f.start(t)
+	ctx := WithCallOptions(context.Background(), CallOptions{Model: "cheap", Fallbacks: []string{"better"}, StepUp: true, Retries: 1})
+	_, err := a.Chat(ctx, "", []Message{{Role: "user", Text: "x"}}, nil, 10)
+	var ee *EarlierError
+	if !errors.As(err, &ee) || len(ee.Earlier) != 1 {
+		t.Fatalf("err = %v", err)
 	}
 }
