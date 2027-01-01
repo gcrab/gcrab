@@ -123,6 +123,7 @@ The unit ships hardened: `ProtectSystem=strict`, `ProtectHome=read-only` (only `
 | `gcrab verify [session]` | Re-hash the event log and report any tampering (exit 1 if broken) |
 | `gcrab mcp list` | Start each configured MCP server and list its tools: which are offered, which are not and why, the fingerprint to pin, and what the offered tools cost in tokens. `gcrab mcp show <server>` also prints what the model is told about each offered tool |
 | `gcrab migrate <dir>` | Import an OpenClaw or Hermes install (provider, model, system prompt, allowlists, memory) and report what did and didn't map. Secrets are never copied into `config.json`, and credential-shaped strings are redacted from imported memory, persona and history. `--history` also imports chat history and is safe to re-run (sessions already imported are skipped); `--force` backs up the config it replaces. Imported memory is written as searchable note files with nothing cut. Importing again replaces the earlier import: notes from a source file that is no longer there, and a single memory file written by an older `gcrab migrate`, are moved aside (kept on disk, no longer recalled) and reported; notes the agent wrote itself are kept. Symlinks in the source are not followed. `--dry-run`, `--from auto\|openclaw\|hermes` |
+| `gcrab serve` | Run the local service mode: gcrab's loop behind a JSON API on a Unix socket or loopback port, for programs in any language. See [docs/SERVICE.md](docs/SERVICE.md) |
 | `gcrab version` | Print the version |
 
 ## Configuration reference
@@ -301,12 +302,18 @@ status, err := harness.Verify("/var/lib/myapp/gcrab", "session-1")
 - **A call that cannot be shown in full is refused, not asked.** If an argument is too large to display, gcrab does not put the question to your approver at all — a yes must never approve content the operator never saw. The refusal names the argument, its size and a SHA-256 prefix, so it can be checked against the event log with `gcrab replay` and run deliberately if that is what you meant.
 - **Spend caps are on by default** ($5 a day, as in the CLI). Set `Limits` to change them, or `NoLimits` to turn them off.
 
+Per-turn options (`agent.Turn`) add named model routes, effort, pictures, JSON output, streaming, a per-turn system prompt and tool list, and per-turn token and dollar caps. `agent.Complete` makes one capped, logged call with no tools. `agent.DeleteSession` and `agent.Prune` erase a session's log and memory.
+
 Names may change before v1.
+
+## Service mode (v0.3)
+
+`gcrab serve` puts the same loop behind a small JSON API on a Unix socket (or a loopback port with a token), so a program in Python or anything else can send every model call through gcrab. The caller lists its tools per request and gcrab sends each tool call to a callback address the operator allowed. Prompt caching, streaming, pictures, model routing with fallbacks, per-request caps and session deletion are all there. None of gcrab's own tools is offered in this mode. The API and config are in [docs/SERVICE.md](docs/SERVICE.md); `deploy/gcrab-serve.service` is a hardened example unit.
 
 ## Roadmap
 
 - **Shipped (v0.1 to v0.2.0)** — kernel, event log with `gcrab verify` hash chain, context budget compiler, fail-closed spend cap ($5/day default), policy engine, CLI + Telegram, crash-safe Telegram inbound spool, per-conversation memory, local-model tool-call shim, `gcrab migrate` (OpenClaw and Hermes), versioned config schema with a downgrade path, doctor, replay.
-- **On main, not yet in a release** — `web_search` and `web_fetch`, off by default, with untrusted-content framing and the taint rule. An MCP client (stdio servers, tools only), off by default, with a per-server tool allowlist and pinned tool definitions: the route to a real browser.
+- **v0.3.0** — `gcrab serve` (local service mode), the `harness` embedding package, prompt caching, streaming, pictures, effort and JSON output on the Anthropic backend, named model routes with fallbacks, per-turn caps, session delete and retention, current model prices with cache pricing. Also first released here: `web_search` and `web_fetch`, off by default, with untrusted-content framing and the taint rule, and an MCP client (stdio servers, tools only), off by default, with a per-server tool allowlist and pinned tool definitions.
 - **v0.5 (planned)** — MCP over HTTP, WhatsApp + Discord (hardened reconnect), cron with token-frugal heartbeats, injection-aware provenance tags on tool output, deterministic session-isolated compaction.
 - **v1.0 (planned)** — LTS branch, upgrade tests, reproducible builds, published threat model, prompt-injection robustness benchmark.
 

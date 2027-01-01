@@ -633,3 +633,36 @@ func short(h string) string {
 	}
 	return h
 }
+
+// ErrInUse is returned by Remove while the session's log is open.
+var ErrInUse = errors.New("eventlog: session log is in use")
+
+// Remove deletes one session's log from disk. It refuses while the log is
+// open (a turn is running), so a delete cannot race a write into a file that
+// would then be recreated. A missing log is not an error.
+//
+// Deleting a log is the one exception to append-only: it exists so a person's
+// words can be erased when they ask, or when an operator's retention period
+// ends. The chain of what remains is unaffected, because each session has
+// its own chain.
+func Remove(dataDir, session string) error {
+	path := filepath.Join(dataDir, "sessions", sanitizeSession(session)+".jsonl")
+	openMu.Lock()
+	defer openMu.Unlock()
+	if _, ok := openLogs[path]; ok {
+		return ErrInUse
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// LastWrite returns when a session's log was last written (zero if absent).
+func LastWrite(dataDir, session string) time.Time {
+	fi, err := os.Stat(filepath.Join(dataDir, "sessions", sanitizeSession(session)+".jsonl"))
+	if err != nil {
+		return time.Time{}
+	}
+	return fi.ModTime()
+}

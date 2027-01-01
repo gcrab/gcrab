@@ -75,6 +75,22 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 	sl.Lock()
 	defer sl.Unlock()
 
+	topts := turnOptionsFrom(ctx)
+	report := topts.Report
+	if report == nil {
+		report = &TurnReport{}
+	}
+	maxOut := k.cfg.Agent.MaxOutputTokens
+	if topts.MaxOutputTokens > 0 {
+		maxOut = topts.MaxOutputTokens
+	}
+	maxTurns := k.cfg.Agent.MaxToolTurns
+	if topts.MaxToolTurns > 0 && topts.MaxToolTurns < maxTurns {
+		maxTurns = topts.MaxToolTurns
+	}
+	callModel := topts.Call.Model // "" = the configured model
+	callCtx := provider.WithCallOptions(ctx, topts.Call)
+
 	elog, err := eventlog.Open(k.cfg.DataDir, session)
 	if err != nil {
 		return "", err
@@ -84,7 +100,7 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 	// The event log is the audit trail AND the source of history. A failed
 	// write is fatal to both guarantees, so it aborts the turn rather than
 	// being discarded.
-	if err := elog.Append(eventlog.UserMessage, userText, nil); err != nil {
+	if err := elog.Append(eventlog.UserMessage, userText, imageMeta(topts.Images)); err != nil {
 		return "", err
 	}
 
@@ -104,7 +120,11 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 	// agent.memory_max_bytes is the per-turn recall budget: the corpus on disk
 	// is unbounded, and only the notes relevant to this message come in.
 	recalled, notesUsed := k.mem.Recall(memNS, userText, k.cfg.Agent.MemoryMaxBytes)
-	compiled := ctxbudget.Compile(k.cfg.Agent.SystemPrompt, recalled, history, k.cfg.Agent.ContextBudgetTokens)
+	system := k.cfg.Agent.SystemPrompt
+	if topts.System != "" {
+		system = topts.System
+	}
+	compiled := ctxbudget.Compile(system, recalled, history, k.cfg.Agent.ContextBudgetTokens)
 	// Which notes entered the prompt is logged. Retrieval that cannot be
 	// audited is worse than no retrieval: when an agent behaves oddly, the
 	// first question is what it was reading.
@@ -145,8 +165,17 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		}
 		msgs = append(msgs, provider.Message{Role: t.Role, Text: t.Text})
 	}
+	// Pictures belong to this turn's message, the last user turn. They are
+	// never in the log, so a later turn does not resend them.
+	if n := len(msgs); n > 0 && len(topts.Images) > 0 && msgs[n-1].Role == "user" {
+		msgs[n-1].Images = topts.Images
+	}
 
-	defs := k.tools.Defs()
+	toolset := k.tools
+	if topts.Tools != nil {
+		toolset = topts.Tools
+	}
+	defs := toolset.Defs()
 	// Tool schemas are sent on EVERY call but were counted in neither the
 	// context budget nor the spend estimate, so both under-reported by a fixed
 	// amount per call. (This is the same fixed-overhead blind spot that makes
@@ -162,7 +191,7 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 	// writes can clear it.
 	tainted := false
 	for turn := 0; ; turn++ {
-		if turn >= k.cfg.Agent.MaxToolTurns {
+		if turn >= maxTurns {
 			_ = elog.Append(eventlog.Error, "max tool turns reached", nil)
 			finalText += "\n[stopped: reached max tool turns]"
 			break
@@ -193,20 +222,28 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		// spend past a configured ceiling. If so, stop BEFORE the call — the cap
 		// is a brake, not a gauge. This is the market's #1 unmet ask.
 		if k.ledger != nil {
-			if ok, reason := k.ledger.Allow(session, used, k.cfg.Agent.MaxOutputTokens); !ok {
+			if ok, reason := k.ledger.AllowModel(session, callModel, used, maxOut); !ok {
 				_ = elog.Append(eventlog.Error, "spend cap reached: "+reason, nil)
 				finalText += "\n[stopped: " + reason + " — raise the cap in config or wait for the daily reset]"
+				report.Stopped = reason
 				break
 			}
 		}
+		// The caller's cap on this one turn, checked the same way.
+		if reason := turnCapReason(k.ledger, topts, report, callModel, used, maxOut); reason != "" {
+			_ = elog.Append(eventlog.Error, "turn cap reached: "+reason, nil)
+			finalText += "\n[stopped: " + reason + "]"
+			report.Stopped = reason
+			break
+		}
 
 		if err := elog.Append(eventlog.ProviderRequest, "", map[string]any{
-			"provider": k.prov.Name(), "messages": len(fitted), "tokens": used, "budget": k.cfg.Agent.ContextBudgetTokens, "turn": turn,
+			"provider": k.prov.Name(), "model": callModel, "messages": len(fitted), "tokens": used, "budget": k.cfg.Agent.ContextBudgetTokens, "turn": turn,
 		}); err != nil {
 			return "", err
 		}
 
-		resp, err := k.prov.Chat(ctx, compiled.System, fitted, defs, k.cfg.Agent.MaxOutputTokens)
+		resp, err := k.prov.Chat(callCtx, compiled.System, fitted, defs, maxOut)
 		if err != nil {
 			_ = elog.Append(eventlog.Error, err.Error(), nil)
 			// Close the turn in the log with an assistant marker. Without this
@@ -221,6 +258,8 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		if err := elog.Append(eventlog.ProviderResponse, resp.Text, map[string]any{
 			"stop_reason": resp.StopReason, "input_tokens": resp.InputTokens,
 			"output_tokens": resp.OutputTokens, "tool_uses": len(resp.ToolUses),
+			"cache_read_tokens": resp.CacheReadTokens, "cache_write_tokens": resp.CacheWriteTokens,
+			"model": resp.Model,
 		}); err != nil {
 			return "", err
 		}
@@ -228,13 +267,29 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		// Record actual spend for this call. Local servers sometimes report no
 		// usage; fall back to the estimate so the meter and cap still work.
 		callIn, callOut := resp.InputTokens, resp.OutputTokens
-		if callIn == 0 && callOut == 0 {
+		if callIn == 0 && callOut == 0 && resp.CacheReadTokens == 0 && resp.CacheWriteTokens == 0 {
 			callIn, callOut = used, ctxbudget.EstimateTokens(resp.Text)
 		}
-		msgIn += callIn
+		msgIn += callIn + resp.CacheReadTokens + resp.CacheWriteTokens
 		msgOut += callOut
+		answered := resp.Model
+		if answered == "" {
+			answered = callModel
+		}
+		usage := budget.Usage{Model: answered, Input: callIn, Output: callOut,
+			CacheRead: resp.CacheReadTokens, CacheWrite: resp.CacheWriteTokens}
 		if k.ledger != nil {
-			k.ledger.Record(session, callIn, callOut)
+			k.ledger.RecordUsage(session, usage)
+			report.USD += k.ledger.CostOf(usage)
+		}
+		report.Calls++
+		report.Input += callIn
+		report.Output += callOut
+		report.CacheRead += resp.CacheReadTokens
+		report.CacheWrite += resp.CacheWriteTokens
+		report.StopReason = resp.StopReason
+		if answered != "" && (len(report.Models) == 0 || report.Models[len(report.Models)-1] != answered) {
+			report.Models = append(report.Models, answered)
 		}
 
 		// Reconcile estimate vs actual. The cap is pre-checked against an
@@ -245,11 +300,11 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		// halts), and a material overshoot is written to the audit trail instead
 		// of disappearing. Never claim gcrab "cannot overshoot" — claim it
 		// cannot KEEP overshooting.
-		if est := used + k.cfg.Agent.MaxOutputTokens; est > 0 && callIn+callOut > 2*est {
+		if est := used + maxOut; est > 0 && usage.Tokens() > 2*est {
 			_ = elog.Append(eventlog.Error, "budget estimate overshoot: provider usage far exceeded the pre-call estimate", map[string]any{
 				"estimated_tokens": est,
-				"actual_tokens":    callIn + callOut,
-				"overshoot_ratio":  float64(callIn+callOut) / float64(est),
+				"actual_tokens":    usage.Tokens(),
+				"overshoot_ratio":  float64(usage.Tokens()) / float64(est),
 			})
 		}
 
@@ -262,8 +317,15 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 		if len(resp.ToolUses) == 0 {
 			break
 		}
+		// A refused reply, one that did not meet its JSON schema, or one cut
+		// off by max_tokens may still carry tool calls. None of them runs.
+		if blocksTools(resp.StopReason) {
+			_ = elog.Append(eventlog.Error, "tool calls not run: reply stopped with "+resp.StopReason, nil)
+			report.Stopped = "reply stopped with " + resp.StopReason
+			break
+		}
 
-		msgs = append(msgs, provider.Message{Role: "assistant", Text: resp.Text, ToolUses: resp.ToolUses})
+		msgs = append(msgs, provider.Message{Role: "assistant", Text: resp.Text, ToolUses: resp.ToolUses, Raw: resp.Raw})
 
 		var outcomes []provider.ToolOutcome
 		for _, tu := range resp.ToolUses {
@@ -278,7 +340,7 @@ func (k *Kernel) HandleWithApprover(ctx context.Context, session, userText strin
 			if tainted {
 				runCtx = tools.WithTaint(ctx)
 			}
-			res := k.tools.RunWith(runCtx, tu.Name, tu.Input, ap, memNS)
+			res := toolset.RunWith(runCtx, tu.Name, tu.Input, ap, memNS)
 			status := "ok"
 			if res.IsError {
 				status = "error"
@@ -398,4 +460,33 @@ func logTrims(elog *eventlog.Log, trims []ctxbudget.Trim) {
 			log.Printf("gcrab: failed to log context trim: %v", err)
 		}
 	}
+}
+
+// turnCapReason returns why the caller's per-turn cap stops the next call, or
+// "" when it fits. It is checked against the estimate before the call, like
+// the daily cap, and against what the turn has already used.
+func turnCapReason(l *budget.Ledger, o TurnOptions, r *TurnReport, model string, estIn, estOut int) string {
+	if o.MaxTokens > 0 {
+		usedTok := r.Input + r.Output + r.CacheRead + r.CacheWrite
+		if usedTok+estIn+estOut > o.MaxTokens {
+			return fmt.Sprintf("this turn's token cap reached (%d used of %d)", usedTok, o.MaxTokens)
+		}
+	}
+	if o.MaxUSD > 0 && l != nil && l.PricedModel(model) {
+		est := l.CostOf(budget.Usage{Model: model, Input: estIn, Output: estOut})
+		if r.USD+est > o.MaxUSD {
+			return fmt.Sprintf("this turn's spend cap reached ($%.4f used of $%.4f)", r.USD, o.MaxUSD)
+		}
+	}
+	return ""
+}
+
+// blocksTools reports a stop reason whose tool calls must not run: a refusal,
+// a reply that failed its schema, or one cut off mid-call by max_tokens.
+func blocksTools(stop string) bool {
+	switch stop {
+	case "refusal", "schema_enforcement_failed", "max_tokens":
+		return true
+	}
+	return false
 }

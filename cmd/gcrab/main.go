@@ -11,6 +11,7 @@
 //	gcrab budget    show today's spend and the configured caps
 //	gcrab migrate   import an existing OpenClaw/Hermes install
 //	gcrab mcp       start the configured MCP servers and list their tools
+//	gcrab serve     run the local service mode (Unix socket or loopback API)
 //	gcrab version   print version
 package main
 
@@ -46,7 +47,7 @@ import (
 
 // version is the compiled-in fallback; release builds override it via
 // -X main.version=$(git describe) from the Makefile.
-var version = "0.2.0"
+var version = "0.3.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -82,6 +83,8 @@ func main() {
 		cmdVerify()
 	case "mcp":
 		cmdMCP()
+	case "serve":
+		cmdServe()
 	case "version":
 		fmt.Println("gcrab", version)
 	default:
@@ -114,6 +117,7 @@ usage: gcrab <command>
   migrate   import an OpenClaw/Hermes install: gcrab migrate <dir> [--from auto|openclaw|hermes] [--dry-run] [--force]
   verify    check the event-log hash chain for tampering: gcrab verify [session]
   mcp       start the configured MCP servers and list their tools: gcrab mcp list | show <server>
+  serve     run the local service mode for other programs (see "service" in the config)
   version   print version
   help      show this help`)
 }

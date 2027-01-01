@@ -54,6 +54,10 @@ type Config struct {
 	// only when policy.mcp_mode is "ask" or "allow".
 	MCP MCPConfig `json:"mcp"`
 
+	// Service configures `gcrab serve`, the local service mode another
+	// program (written in any language) calls over a Unix socket or loopback.
+	Service ServiceConfig `json:"service"`
+
 	// DataDir holds sessions, event logs, and memory. Default: ~/.gcrab
 	DataDir string `json:"data_dir"`
 
@@ -76,6 +80,50 @@ type LimitsConfig struct {
 	// for known models. Required to enforce a *dollar* cap on an unknown model.
 	InputUSDPerMTok  float64 `json:"input_usd_per_mtok"`
 	OutputUSDPerMTok float64 `json:"output_usd_per_mtok"`
+}
+
+// ServiceConfig configures `gcrab serve`. Nothing here is used by `gcrab run`
+// or `gcrab chat`.
+type ServiceConfig struct {
+	// Listen is "unix:/path/to.sock" (the default, recommended) or a
+	// loopback TCP address such as "127.0.0.1:8787". Anything but loopback
+	// is refused.
+	Listen string `json:"listen"`
+	// SocketMode is the Unix socket's permission bits (default 0660), so a
+	// caller in the socket's group can connect.
+	SocketMode uint32 `json:"socket_mode"`
+	// TokenFile holds a bearer token every request must carry. Required for
+	// TCP (any local process can reach a loopback port); optional on a socket.
+	TokenFile string `json:"token_file"`
+	// Routes name model settings a caller picks per request.
+	Routes map[string]RouteConfig `json:"routes"`
+	// DefaultRoute is used when a request names neither a route nor a model.
+	DefaultRoute string `json:"default_route"`
+	// AllowModels are the models a request may name directly. Route models
+	// are always allowed. Empty: only routes and the configured model.
+	AllowModels []string `json:"allow_models"`
+	// ToolCallbacks is the complete list of addresses a request may ask
+	// gcrab to send tool calls to: "unix:/path.sock" or an http URL on
+	// 127.0.0.1 or [::1]. A request naming anything else is refused.
+	ToolCallbacks []string `json:"tool_callbacks"`
+	// ToolTimeoutSeconds bounds one tool callback (default 60).
+	ToolTimeoutSeconds int `json:"tool_timeout_seconds"`
+	// RetainHours deletes every session whose log was last written longer
+	// ago, checked every 10 minutes (0 = keep until deleted).
+	RetainHours int `json:"retain_hours"`
+	// MaxConcurrent bounds requests handled at once (default 2).
+	MaxConcurrent int `json:"max_concurrent"`
+	// MaxRequestBytes bounds one request body (default 32 MiB, for pictures).
+	MaxRequestBytes int64 `json:"max_request_bytes"`
+}
+
+// RouteConfig is one named set of model settings.
+type RouteConfig struct {
+	Model           string   `json:"model"`
+	Effort          string   `json:"effort,omitempty"`
+	Thinking        string   `json:"thinking,omitempty"`
+	MaxOutputTokens int      `json:"max_output_tokens,omitempty"`
+	Fallbacks       []string `json:"fallbacks,omitempty"`
 }
 
 // WebConfig configures web_search and web_fetch. Whether they run at all is

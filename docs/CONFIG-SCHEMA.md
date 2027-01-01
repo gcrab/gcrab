@@ -35,7 +35,8 @@ backward-compatible by construction:
   default.
 
 So adding a setting is safe in both directions and does **not** change
-`schema_version`.
+`schema_version`. (v0.3.0 added the optional `service` block this way; see
+[SERVICE.md](SERVICE.md).)
 
 **The version bumps only for breaking changes** — a field renamed, removed, or
 given new meaning. When that happens gcrab migrates your config *forward* on

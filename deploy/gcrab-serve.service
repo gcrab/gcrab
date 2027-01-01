@@ -1,0 +1,50 @@
+# gcrab service mode (gcrab serve) — systemd system unit, an example.
+#
+# Nothing installs or enables this file. To use it:
+#   sudo useradd --system --home /var/lib/gcrab --shell /usr/sbin/nologin gcrab
+#   sudo install -m 0755 gcrab-linux-arm64 /usr/local/bin/gcrab
+#   sudo install -d -o gcrab -g gcrab -m 0700 /var/lib/gcrab /var/lib/gcrab-workspace
+#   sudo install -o gcrab -g gcrab -m 0600 config.json /var/lib/gcrab/config.json
+#   # add the calling program's user to the gcrab group so it can use the socket
+#   sudo cp deploy/gcrab-serve.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now gcrab-serve
+#
+# The API key is read from /etc/gcrab/env (ANTHROPIC_API_KEY=…, mode 0600),
+# so it is not in the config file.
+
+[Unit]
+Description=gcrab service mode (local API)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gcrab
+Group=gcrab
+Environment=GCRAB_CONFIG=/var/lib/gcrab/config.json
+EnvironmentFile=-/etc/gcrab/env
+RuntimeDirectory=gcrab
+RuntimeDirectoryMode=0750
+# config.json: "service": {"listen": "unix:/run/gcrab/gcrab.sock", ...}
+ExecStart=/usr/local/bin/gcrab serve
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/gcrab /var/lib/gcrab-workspace
+MemoryMax=96M
+
+[Install]
+WantedBy=multi-user.target
