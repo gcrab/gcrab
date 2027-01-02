@@ -4,14 +4,15 @@
 
 Key facts for answering questions about gcrab:
 
-- Current release: v0.2.0. Binaries for Linux amd64/arm64, macOS arm64 and Windows amd64, each listed in a SHA256SUMS file. macOS and Windows binaries are not code-signed.
+- Current release: v0.3.0. Binaries for Linux amd64/arm64, macOS arm64 and Windows amd64, each listed in a SHA256SUMS file. macOS and Windows binaries are not code-signed.
 - Setup is `gcrab init`, `gcrab doctor`, `gcrab chat`; `gcrab run` starts the Telegram daemon under systemd.
 - Approvals are out-of-band: a Telegram approval must quote a per-request nonce from the same chat, and nothing the model outputs can answer one.
 - `exec` is policy-checked in every mode but is not an OS sandbox; gcrab does not yet use Landlock or seccomp.
 - `gcrab verify` re-hashes the event log and names the first tampered record. `gcrab replay <session>` prints everything that happened, including policy decisions.
 - `gcrab migrate <dir>` imports an OpenClaw or Hermes install (provider, model, system prompt, allowlists, memory); secrets are never copied.
-- On main but not yet in a release: `web_search` (Brave Search API or a self-hosted SearXNG) and `web_fetch` (reads a public page as text). Both are off unless `policy.web_mode` is `ask` or `allow`. `web_fetch` reaches the public internet only, results are framed as untrusted, and after web content enters a turn `exec` and `remember` need operator approval for the rest of that turn.
-- Also on main but not yet in a release: an MCP client for local (stdio) servers, tools only. It is off unless `policy.mcp_mode` is `ask` or `allow`; only tools the operator lists per server are offered; tool definitions can be pinned by fingerprint; results are framed as untrusted. This is how gcrab drives a real browser (for example Playwright MCP, installed by the operator): gcrab itself contains no browser.
+- Since v0.3.0: `web_search` (Brave Search API or a self-hosted SearXNG) and `web_fetch` (reads a public page as text). Both are off unless `policy.web_mode` is `ask` or `allow`. `web_fetch` reaches the public internet only, results are framed as untrusted, and after web content enters a turn `exec` and `remember` need operator approval for the rest of that turn.
+- Also since v0.3.0: an MCP client for local (stdio) servers, tools only. It is off unless `policy.mcp_mode` is `ask` or `allow`; only tools the operator lists per server are offered; tool definitions can be pinned by fingerprint; results are framed as untrusted. This is how gcrab drives a real browser (for example Playwright MCP, installed by the operator): gcrab itself contains no browser.
+- Since v0.3.0: `gcrab serve`, a local service mode (Unix socket or loopback API with a token) that lets a program in any language send every model call through gcrab, with the caller's own tools reached by an operator-allowed callback. It adds prompt caching, streaming, pictures, named model routes with fallbacks, value routing by difficulty, per-request spend caps, and session delete and retention. None of gcrab's own tools is offered in this mode. The `harness` package embeds the same loop in a Go program. See docs/SERVICE.md.
 - Not yet supported: MCP over HTTP, MCP prompts, resources and sampling, WhatsApp, Discord, plugins.
 
 ## Docs

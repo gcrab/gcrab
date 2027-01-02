@@ -130,6 +130,13 @@ type Options struct {
 	// ($5 a day); set NoLimits to run with no caps.
 	Limits   Limits
 	NoLimits bool
+
+	// Routes name model settings a caller picks per turn with
+	// TurnOptions.Route (for example "easy", "hard"). Optional.
+	Routes map[string]Route
+	// ValueRouting picks a model per turn from TurnOptions.Difficulty.
+	// Optional.
+	ValueRouting *ValueRouting
 }
 
 // Agent runs gcrab's loop for an embedding program. Safe for concurrent use;
@@ -138,6 +145,19 @@ type Agent struct {
 	k        *kernel.Kernel
 	approver Approver
 	dataDir  string
+
+	prov      Provider
+	ledger    *budget.Ledger
+	mem       *memory.Store
+	memNS     string
+	routes    map[string]Route
+	system    string
+	ctxBudget int
+	maxOut    int
+	gate      Gate
+	memMax    int
+	memMode   string
+	value     *ValueRouting
 }
 
 // New builds an Agent. It fails on a missing DataDir or Provider, and on a
@@ -193,10 +213,35 @@ func New(opts Options) (*Agent, error) {
 	}
 	ledger := budget.New(opts.DataDir, opts.Model, lim)
 
+	for name, r := range opts.Routes {
+		if strings.TrimSpace(name) == "" {
+			return nil, errors.New("harness: a route has no name")
+		}
+		if err := r.validate(); err != nil {
+			return nil, fmt.Errorf("harness: route %q: %w", name, err)
+		}
+	}
+	if opts.ValueRouting != nil {
+		if err := opts.ValueRouting.validate(); err != nil {
+			return nil, fmt.Errorf("harness: %w", err)
+		}
+	}
 	return &Agent{
-		k:        kernel.New(cfg, opts.Provider, set, mem, ledger),
-		approver: opts.Approver,
-		dataDir:  opts.DataDir,
+		value:     opts.ValueRouting,
+		k:         kernel.New(cfg, opts.Provider, set, mem, ledger),
+		approver:  opts.Approver,
+		dataDir:   opts.DataDir,
+		prov:      opts.Provider,
+		ledger:    ledger,
+		mem:       mem,
+		memNS:     opts.MemoryNamespace,
+		routes:    opts.Routes,
+		system:    agentCfg.SystemPrompt,
+		ctxBudget: agentCfg.ContextBudgetTokens,
+		maxOut:    agentCfg.MaxOutputTokens,
+		gate:      opts.Gate,
+		memMax:    agentCfg.MemoryMaxBytes,
+		memMode:   memMode,
 	}, nil
 }
 

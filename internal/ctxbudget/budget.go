@@ -48,8 +48,22 @@ func estimateMessage(m provider.Message) int {
 	for _, o := range m.ToolOutcomes {
 		n += EstimateTokens(o.Content) + 8
 	}
+	// A raw assistant turn is sent verbatim, reasoning blocks included, so it
+	// is counted by what goes on the wire. Shrinking such a turn drops Raw
+	// (see shrinkToolUses and shrinkText), so the stub is what is sent.
+	if len(m.Raw) > 0 {
+		if r := EstimateTokens(string(m.Raw)) + 4; r > n {
+			n = r
+		}
+	}
+	// A picture costs roughly (width x height) / 750 tokens; 1,600 covers the
+	// API's default downscale to about 1.15 megapixels.
+	n += imageTokens * len(m.Images)
 	return n
 }
+
+// imageTokens is the estimate for one picture.
+const imageTokens = 1600
 
 // Trim records one budget-driven reduction so the caller can log it.
 type Trim struct {
@@ -236,6 +250,8 @@ func shrinkToolUses(m *provider.Message, total int, trims *[]Trim) int {
 	if len(m.ToolUses) == 0 {
 		return total
 	}
+	whole := estimateMessage(*m)
+	changed := false
 	uses := make([]provider.ToolUse, len(m.ToolUses))
 	copy(uses, m.ToolUses)
 	for j := range uses {
@@ -244,23 +260,35 @@ func shrinkToolUses(m *provider.Message, total int, trims *[]Trim) int {
 			continue
 		}
 		uses[j].Input = trimmedInput
-		total -= before - EstimateTokens(fmt.Sprint(trimmedInput))
+		changed = true
 		*trims = append(*trims, Trim{What: "tool_use",
 			Detail: fmt.Sprintf("tool call %s input replaced with a placeholder to fit budget", uses[j].ID),
 			Tokens: before - EstimateTokens(fmt.Sprint(trimmedInput))})
 	}
+	if !changed {
+		return total
+	}
 	m.ToolUses = uses
-	return total
+	m.Raw = nil
+	return total - whole + estimateMessage(*m)
 }
 
 // shrinkText stubs an oversized message text.
 func shrinkText(m *provider.Message, total int, trims *[]Trim) int {
 	if len(m.Text) <= len(stub) {
+		if len(m.Raw) > 0 {
+			// Nothing to stub but reasoning blocks: drop them.
+			whole := estimateMessage(*m)
+			m.Raw = nil
+			return total - whole + estimateMessage(*m)
+		}
 		return total
 	}
 	before := EstimateTokens(m.Text)
+	whole := estimateMessage(*m)
 	m.Text = stub
-	total -= before - EstimateTokens(stub)
+	m.Raw = nil
+	total = total - whole + estimateMessage(*m)
 	*trims = append(*trims, Trim{What: "text",
 		Detail: "message text replaced with a stub to fit budget", Tokens: before - EstimateTokens(stub)})
 	return total

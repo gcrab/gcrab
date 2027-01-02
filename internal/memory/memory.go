@@ -13,6 +13,7 @@
 package memory
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -265,4 +266,19 @@ func truncateRunes(s string, n int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+// Remove deletes a namespace's memory: its legacy single file and its
+// directory of notes. An empty namespace is refused, because it would
+// resolve to the shared default namespace.
+func (s *Store) Remove(ns string) error {
+	if strings.TrimSpace(ns) == "" {
+		return errors.New("memory: refusing to remove the default namespace")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.Remove(s.pathFor(ns)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return os.RemoveAll(s.notesDir(ns))
 }

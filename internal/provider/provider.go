@@ -29,7 +29,10 @@ func transientStatus(code int) bool {
 // each call (a request body cannot be reused). It returns the final response and
 // its already-read, size-limited body.
 func doWithRetry(ctx context.Context, client *http.Client, newReq func() (*http.Request, error), maxLimit int64) (int, []byte, error) {
-	const attempts = 4
+	attempts := 4
+	if n := CallOptionsFrom(ctx).Retries; n > 0 {
+		attempts = n
+	}
 	backoff := 500 * time.Millisecond
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
@@ -123,6 +126,14 @@ type Message struct {
 	Text         string
 	ToolUses     []ToolUse     // assistant turns may carry tool calls
 	ToolOutcomes []ToolOutcome // user turns may carry tool results
+	// Images ride on a user turn, after its text. They are sent to the
+	// provider only; the event log records their count and digests.
+	Images []Image
+	// Raw is the provider's own content for an assistant turn produced in
+	// the current tool loop (Response.Raw). When set, a provider that
+	// understands it sends it back verbatim instead of rebuilding the turn,
+	// so reasoning blocks the API requires in a tool loop are preserved.
+	Raw opaque
 }
 
 // Response is a provider reply.
@@ -132,6 +143,18 @@ type Response struct {
 	StopReason   string // "end_turn" | "tool_use" | "max_tokens" | ...
 	InputTokens  int
 	OutputTokens int
+	// Prompt-cache usage (Anthropic). InputTokens excludes both.
+	CacheReadTokens  int
+	CacheWriteTokens int
+	// Model is the model that answered (a fallback may differ from the
+	// one asked for).
+	Model string
+	// Raw is the provider's own content for this reply; see Message.Raw.
+	Raw opaque
+	// Earlier lists what earlier attempts of this call used when it stepped
+	// up to another model after a refusal (CallOptions.StepUp). They were
+	// billed, so they must be recorded too.
+	Earlier []CallUsage
 }
 
 // Provider is the minimal LLM contract gcrab needs.
